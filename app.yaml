@@ -1,0 +1,47 @@
+name: rnr
+region: lon
+
+services:
+  - name: api
+    github:
+      repo: siddheshdhuri/rnr
+      branch: main
+      deploy_on_push: true
+    source_dir: /
+    dockerfile_path: Dockerfile
+    run_command: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    http_port: 8080
+    envs:
+      - key: DATABASE_SSLMODE
+        value: verify-full
+        scope: RUN_TIME
+        type: GENERAL
+      - key: DATABASE_SSLROOTCERT
+        value: /app/certs/do-ca.crt
+        scope: RUN_TIME
+        type: GENERAL
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    health_check:
+      http_path: /health/live
+
+workers:
+  - name: worker
+    github:
+      repo: siddheshdhuri/rnr
+      branch: main
+      deploy_on_push: true
+    source_dir: /
+    dockerfile_path: Dockerfile
+    run_command: python -m app.worker
+    envs:
+      - key: DATABASE_SSLMODE
+        value: verify-full
+        scope: RUN_TIME
+        type: GENERAL
+      - key: DATABASE_SSLROOTCERT
+        value: /app/certs/do-ca.crt
+        scope: RUN_TIME
+        type: GENERAL
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb

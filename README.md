@@ -1,1 +1,79 @@
 # rnr
+
+## MVP backend
+
+The API accepts Telegram webhook updates only after validating
+`TELEGRAM_WEBHOOK_SECRET`. It stores each update in PostgreSQL under a unique
+`(provider, provider_event_id)` constraint and enqueues it in the `rnr` Redis
+queue. Telegram retries are deduplicated; queue or database outages return a
+retryable `503`. The worker currently resolves Telegram identities and creates
+the initial profile/link rows. Workout, nutrition, fasting, LLM, vision, and
+outbound-message processing remain subsequent MVP work.
+
+### Local configuration
+
+Copy `.env.example` to `.env` and replace its placeholders with newly rotated
+credentials. `.env` is ignored by Git. PostgreSQL uses `sslmode=verify-full`
+and the CA path from `DATABASE_SSLROOTCERT`; Valkey must use a `rediss://` URL.
+For local development, replace the example hosts with the **Public network**
+hostnames shown in each DigitalOcean database's Connection Details. Add your
+current public IP as a trusted source on both clusters, using a single-IP
+`/32` rule. Do not open the database firewall to `0.0.0.0/0`. Public hostnames
+are for local development; App Platform should use the private VPC hostnames.
+Prefer a separate development database and Valkey cluster/instance so local
+tests cannot modify production data or consume production queue jobs.
+
+Download the PostgreSQL cluster CA certificate from the DigitalOcean
+database's **Overview > Connection Details > Download CA certificate** and
+save it as `certs/do-ca.crt`. That certificate is public CA material, not a
+password; because App Platform builds from GitHub, include this public
+certificate in the repository so the Dockerfile can copy it to
+`/app/certs/do-ca.crt`. URL-encode reserved characters in rotated passwords.
+Do not substitute the example path `/path/to/ca-certificate.crt`.
+
+Apply database migrations and run each process separately:
+
+```sh
+alembic upgrade head
+uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8080}"
+python -m app.worker
+```
+
+`/health/live` checks that the web process responds. `/health/ready` checks
+PostgreSQL and Redis. `/health/metrics` reports queue depth, worker counts,
+inbound deduplications, and failed outbox count. The Telegram bot token and
+LLM/vision credentials are not required until their adapters are implemented.
+
+### DigitalOcean App Platform
+
+`app.yaml` follows the current App Platform specification with separate
+`services` and `workers` components and points to `siddheshdhuri/rnr` on `main`.
+The code changes are local and have not been pushed. Set `DATABASE_URL` and
+`REDIS_URL` as encrypted secrets on both components. Set
+`TELEGRAM_WEBHOOK_SECRET` as an encrypted API secret. Add bot/LLM credentials
+only to the worker when their adapters are implemented. Use the private
+connection strings and configure database trusted sources/VPC access for the
+app components. The app region is `lon` (DigitalOcean LON1). Managed resources
+have been created by you; the application has not yet been deployed.
+
+The current App Platform spec supports always-on `workers` and scheduled `jobs`
+(`kind: SCHEDULED` with a cron expression and time zone). The Sunday job is
+intentionally not included until its behavior is implemented.
+
+### Telegram webhook setup
+
+The webhook runs in the public `api` web component at
+`https://<app-name>.ondigitalocean.app/webhooks/telegram`; the `worker`
+component consumes the queued events and does not receive Telegram webhooks
+directly. Generate your own random secret (Telegram does not issue one):
+
+```sh
+openssl rand -hex 32
+```
+
+Set that same value as the encrypted `TELEGRAM_WEBHOOK_SECRET` on the App
+Platform `api` component and pass it as `secret_token` when calling Telegram's
+`setWebhook` Bot API method. Telegram then sends it in the
+`X-Telegram-Bot-Api-Secret-Token` header, which the API verifies. The bot token
+is a different credential; use it only to call `setWebhook` and store it as a
+secret, never in source control.
