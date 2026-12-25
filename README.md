@@ -40,7 +40,9 @@ python -m app.worker
 ```
 
 The worker sets RQ's `worker_ttl` to 240 seconds so its blocking dequeue stays
-below the five-minute Redis connection cutoff observed on App Platform.
+below the five-minute Redis connection cutoff observed on App Platform. Redis
+connections also use a 30-second health check to keep RQ's Pub/Sub connection
+active while the worker is idle.
 
 `/health/live` checks that the web process responds. `/health/ready` checks
 PostgreSQL and Redis. `/health/metrics` reports queue depth, worker counts,

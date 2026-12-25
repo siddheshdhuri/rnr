@@ -18,6 +18,7 @@ def _redis_connection_options(url: str) -> dict[str, int | str | bool]:
     options: dict[str, int | str | bool] = {
         "socket_connect_timeout": 5,
         "socket_timeout": 5,
+        "health_check_interval": 30,
     }
     if url.startswith("rediss://"):
         query = parse_qs(urlsplit(url).query)
