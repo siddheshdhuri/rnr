@@ -39,6 +39,9 @@ uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8080}"
 python -m app.worker
 ```
 
+The worker sets RQ's `worker_ttl` to 240 seconds so its blocking dequeue stays
+below the five-minute Redis connection cutoff observed on App Platform.
+
 `/health/live` checks that the web process responds. `/health/ready` checks
 PostgreSQL and Redis. `/health/metrics` reports queue depth, worker counts,
 inbound deduplications, and failed outbox count. The Telegram bot token and

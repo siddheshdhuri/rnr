@@ -98,7 +98,8 @@ def run_worker() -> None:
     settings = get_settings()
     if not settings.redis_url:
         raise RuntimeError("REDIS_URL is required")
-    Worker(["rnr"], connection=get_redis_connection()).work()
+    # Keep RQ's blocking dequeue below the observed five-minute idle cutoff.
+    Worker(["rnr"], connection=get_redis_connection(), worker_ttl=240).work()
 
 
 if __name__ == "__main__":
