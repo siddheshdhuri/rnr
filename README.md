@@ -6,9 +6,10 @@ The API accepts Telegram webhook updates only after validating
 `TELEGRAM_WEBHOOK_SECRET`. It stores each update in PostgreSQL under a unique
 `(provider, provider_event_id)` constraint and enqueues it in the `rnr` Redis
 queue. Telegram retries are deduplicated; queue or database outages return a
-retryable `503`. The worker currently resolves Telegram identities and creates
-the initial profile/link rows. Workout, nutrition, fasting, LLM, vision, and
-outbound-message processing remain subsequent MVP work.
+retryable `503`. The worker resolves Telegram identities and creates the
+initial profile/link rows. It replies to `/start`, `/help`, and other messages
+through a PostgreSQL outbox, retrying failed Telegram sends. Workout, nutrition,
+fasting, LLM, and vision processing remain subsequent MVP work.
 
 ### Local configuration
 
@@ -46,20 +47,21 @@ active while the worker is idle.
 
 `/health/live` checks that the web process responds. `/health/ready` checks
 PostgreSQL and Redis. `/health/metrics` reports queue depth, worker counts,
-inbound deduplications, and failed outbox count. The Telegram bot token and
-LLM/vision credentials are not required until their adapters are implemented.
+inbound deduplications, and failed outbox count. Set `TELEGRAM_BOT_TOKEN` as an
+encrypted runtime secret on the worker. LLM/vision credentials are not required
+until those adapters are implemented.
 
 ### DigitalOcean App Platform
 
-`app.yaml` follows the current App Platform specification with separate
-`services` and `workers` components and points to `siddheshdhuri/rnr` on `main`.
-The code changes are local and have not been pushed. Set `DATABASE_URL` and
-`REDIS_URL` as encrypted secrets on both components. Set
-`TELEGRAM_WEBHOOK_SECRET` as an encrypted API secret. Add bot/LLM credentials
-only to the worker when their adapters are implemented. Use the private
-connection strings and configure database trusted sources/VPC access for the
-app components. The app region is `lon` (DigitalOcean LON1). Managed resources
-have been created by you; the application has not yet been deployed.
+`app.yaml` defines separate API `services` and `workers` components and points
+to `siddheshdhuri/rnr` on `main`. Set `DATABASE_URL` and `REDIS_URL` as
+encrypted secrets on both components. Set `TELEGRAM_WEBHOOK_SECRET` as an
+encrypted API secret and `TELEGRAM_BOT_TOKEN` as an encrypted worker secret.
+Use the private connection strings and configure database trusted sources/VPC
+access for the app components. The app region is `lon` (DigitalOcean LON1).
+Outbox delivery retries with increasing delays and marks messages failed after
+eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
+message but the response is lost, a retry can send a duplicate.
 
 The current App Platform spec supports always-on `workers` and scheduled `jobs`
 (`kind: SCHEDULED` with a cron expression and time zone). The Sunday job is
