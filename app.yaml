@@ -43,5 +43,9 @@ workers:
         value: /app/certs/do-ca.crt
         scope: RUN_TIME
         type: GENERAL
+      - key: LLM_AGENT_ENDPOINT
+        value: https://tuaujokjum56ctav5jgf2szr.agents.do-ai.run
+        scope: RUN_TIME
+        type: GENERAL
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-1gb

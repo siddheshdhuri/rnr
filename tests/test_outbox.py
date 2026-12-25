@@ -3,11 +3,20 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.adapters.telegram import TelegramDeliveryError
-from app.db.models import AgentJob, Base, InboundEvent, OutboxMessage
+from app.core.workout import WorkoutExtraction
+from app.db.models import (
+    AgentJob,
+    Base,
+    InboundEvent,
+    OutboxMessage,
+    WorkoutDraft,
+    WorkoutSession,
+    WorkoutSet,
+)
 from app.worker import (
     _deliver_pending_outbox_messages,
     _telegram_message_reply,
@@ -19,18 +28,12 @@ class TelegramReplyTests(unittest.TestCase):
     def test_builds_start_help_and_fallback_replies(self) -> None:
         cases = (
             ("/start@rnr_test_bot", "Welcome to RNR!"),
-            ("/help", "RNR is online"),
-            ("hello", "I received your message"),
-            (None, "I received your message"),
+            ("/help", "Confirm and Cancel"),
+            (None, "Confirm and Cancel"),
         )
         for text, expected in cases:
             with self.subTest(text=text):
-                reply = _telegram_message_reply(
-                    {"message": {"chat": {"id": 123}, "text": text}}
-                )
-                self.assertIsNotNone(reply)
-                self.assertEqual(reply[0], "123")
-                self.assertIn(expected, reply[1])
+                self.assertIn(expected, _telegram_message_reply(text))
 
 
 class OutboxDeliveryTests(unittest.TestCase):
@@ -52,12 +55,14 @@ class OutboxDeliveryTests(unittest.TestCase):
         Base.metadata.drop_all(self.engine)
         self.engine.dispose()
 
-    def _create_inbound_job(self, payload: dict[str, object]) -> str:
+    def _create_inbound_job(
+        self, payload: dict[str, object], event_id: str = "123"
+    ) -> str:
         with self.session_factory() as session:
             with session.begin():
                 event = InboundEvent(
                     provider="telegram",
-                    provider_event_id="123",
+                    provider_event_id=event_id,
                     payload=payload,
                     delivery_attempts=1,
                 )
@@ -144,6 +149,208 @@ class OutboxDeliveryTests(unittest.TestCase):
             process_inbound_event(job_id)
 
         self.assertEqual(len(self._outbox_messages()), 1)
+
+    def test_workout_is_drafted_then_saved_only_after_confirm_button(self) -> None:
+        job_id = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "I did bench press for 3 sets of 8 reps at 60 kilograms",
+                },
+            }
+        )
+        extraction = WorkoutExtraction.model_validate(
+            {
+                "status": "workout",
+                "exercises": [
+                    {
+                        "name": "Bench press",
+                        "sets": [
+                            {"reps": 8, "weight": 60, "weight_unit": "kg"},
+                            {"reps": 8, "weight": 60, "weight_unit": "kg"},
+                            {"reps": 8, "weight": 60, "weight_unit": "kg"},
+                        ],
+                    }
+                ],
+            }
+        )
+        with (
+            patch("app.worker.extract_workout", return_value=extraction),
+            patch("app.worker.send_message", return_value="51") as send_message,
+        ):
+            process_inbound_event(job_id)
+
+        with self.session_factory() as session:
+            draft = session.scalar(select(WorkoutDraft))
+            self.assertIsNotNone(draft)
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                0,
+            )
+            outbox = session.scalar(
+                select(OutboxMessage).where(OutboxMessage.status == "sent")
+            )
+            self.assertIn("Confirm & save", str(outbox.payload["reply_markup"]))
+            self.assertIn(str(draft.id), str(outbox.payload["reply_markup"]))
+        send_message.assert_called_once()
+
+        callback_payload = {
+            "update_id": 124,
+            "callback_query": {
+                "id": "callback-1",
+                "from": {"id": 456},
+                "message": {
+                    "message_id": 51,
+                    "chat": {"id": 789, "type": "private"},
+                },
+                "data": f"workout:confirm:{draft.id}",
+            },
+        }
+        callback_job = self._create_inbound_job(callback_payload, "124")
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard") as remove_keyboard,
+        ):
+            process_inbound_event(callback_job)
+
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(WorkoutDraft)))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                1,
+            )
+            sets = list(session.scalars(select(WorkoutSet)).all())
+            self.assertEqual(len(sets), 3)
+            self.assertEqual({workout_set.exercise for workout_set in sets}, {"Bench press"})
+            self.assertEqual({workout_set.reps for workout_set in sets}, {8})
+            self.assertEqual({workout_set.weight for workout_set in sets}, {60})
+        answer_callback.assert_called_once_with("callback-1", "Workout saved.")
+        remove_keyboard.assert_called_once_with("789", 51)
+
+    def test_cancel_button_discards_draft_without_saving(self) -> None:
+        job_id = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "I did squats 3 sets of 10 bodyweight",
+                },
+            }
+        )
+        extraction = WorkoutExtraction.model_validate(
+            {
+                "status": "workout",
+                "exercises": [
+                    {
+                        "name": "Squat",
+                        "sets": [
+                            {"reps": 10, "weight": None, "weight_unit": None},
+                        ],
+                    }
+                ],
+            }
+        )
+        with (
+            patch("app.worker.extract_workout", return_value=extraction),
+            patch("app.worker.send_message", return_value="52"),
+        ):
+            process_inbound_event(job_id)
+
+        with self.session_factory() as session:
+            draft = session.scalar(select(WorkoutDraft))
+        callback_job = self._create_inbound_job(
+            {
+                "update_id": 124,
+                "callback_query": {
+                    "id": "callback-2",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 52,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:cancel:{draft.id}",
+                },
+            },
+            "124",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(callback_job)
+
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(WorkoutDraft)))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                0,
+            )
+        answer_callback.assert_called_once_with("callback-2", "Canceled. Nothing was saved.")
+
+    def test_confirmation_button_cannot_save_another_users_draft(self) -> None:
+        job_id = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "I did squats 3 sets of 10 bodyweight",
+                },
+            }
+        )
+        extraction = WorkoutExtraction.model_validate(
+            {
+                "status": "workout",
+                "exercises": [
+                    {
+                        "name": "Squat",
+                        "sets": [{"reps": 10, "weight": None, "weight_unit": None}],
+                    }
+                ],
+            }
+        )
+        with (
+            patch("app.worker.extract_workout", return_value=extraction),
+            patch("app.worker.send_message", return_value="53"),
+        ):
+            process_inbound_event(job_id)
+        with self.session_factory() as session:
+            draft = session.scalar(select(WorkoutDraft))
+
+        callback_job = self._create_inbound_job(
+            {
+                "update_id": 124,
+                "callback_query": {
+                    "id": "callback-3",
+                    "from": {"id": 999},
+                    "message": {
+                        "message_id": 53,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:confirm:{draft.id}",
+                },
+            },
+            "124",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(callback_job)
+
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(WorkoutDraft, draft.id))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                0,
+            )
+        answer_callback.assert_called_once_with(
+            "callback-3",
+            "This workout preview has expired or was already handled.",
+        )
 
 
 if __name__ == "__main__":

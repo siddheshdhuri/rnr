@@ -1,0 +1,105 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+from pydantic import SecretStr, ValidationError
+
+from app.adapters.llm import WorkoutExtractionError, extract_workout
+from app.core.workout import WorkoutExtraction, format_workout_preview
+
+
+class WorkoutExtractionTests(unittest.TestCase):
+    def test_validates_and_formats_strength_workout(self) -> None:
+        extraction = WorkoutExtraction.model_validate(
+            {
+                "status": "workout",
+                "exercises": [
+                    {
+                        "name": " Bench press ",
+                        "sets": [
+                            {"reps": 8, "weight": 60, "weight_unit": "kilograms"},
+                            {"reps": 6, "weight": None, "weight_unit": None},
+                        ],
+                    }
+                ],
+            }
+        )
+
+        self.assertEqual(extraction.exercises[0].name, "Bench press")
+        self.assertEqual(extraction.exercises[0].sets[0].weight_unit, "kg")
+        preview = format_workout_preview(extraction.exercises)
+        self.assertIn("8 reps @ 60 kg", preview)
+        self.assertIn("6 reps @ bodyweight / unspecified weight", preview)
+
+    def test_rejects_inconsistent_or_unbounded_extraction(self) -> None:
+        with self.assertRaises(ValidationError):
+            WorkoutExtraction.model_validate(
+                {
+                    "status": "workout",
+                    "exercises": [
+                        {
+                            "name": "Squat",
+                            "sets": [{"reps": 10, "weight": 40, "weight_unit": None}],
+                        }
+                    ],
+                }
+            )
+
+    def test_calls_digitalocean_agent_chat_endpoint_with_bearer_access_key(self) -> None:
+        output = {
+            "status": "workout",
+            "exercises": [
+                {
+                    "name": "Squat",
+                    "sets": [{"reps": 5, "weight": 80, "weight_unit": "kg"}],
+                }
+            ],
+        }
+        response = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(output)}}]},
+        )
+        settings = SimpleNamespace(
+            llm_api_key=SecretStr("test-agent-access-key"),
+            llm_agent_endpoint="https://agent.example/",
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=response) as post,
+        ):
+            extraction = extract_workout("I squatted 5 reps at 80 kilograms")
+
+        self.assertEqual(extraction.status, "workout")
+        self.assertEqual(
+            post.call_args.args[0],
+            "https://agent.example/api/v1/chat/completions",
+        )
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Authorization"],
+            "Bearer test-agent-access-key",
+        )
+
+    def test_invalid_agent_response_fails_without_echoing_workout_text(self) -> None:
+        response = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "not json"}}]},
+        )
+        settings = SimpleNamespace(
+            llm_api_key=SecretStr("test-agent-access-key"),
+            llm_agent_endpoint="https://agent.example",
+        )
+        private_text = "my private workout details"
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=response),
+        ):
+            with self.assertRaises(WorkoutExtractionError) as raised:
+                extract_workout(private_text)
+
+        self.assertNotIn(private_text, str(raised.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

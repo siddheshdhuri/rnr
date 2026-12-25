@@ -46,6 +46,17 @@ class WorkoutSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class WorkoutDraft(Base):
+    __tablename__ = "workout_drafts"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_workout_drafts_user_id"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    exercises: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class WorkoutSet(Base):
     __tablename__ = "workout_sets"
 

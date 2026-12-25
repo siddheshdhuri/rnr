@@ -8,8 +8,10 @@ The API accepts Telegram webhook updates only after validating
 queue. Telegram retries are deduplicated; queue or database outages return a
 retryable `503`. The worker resolves Telegram identities and creates the
 initial profile/link rows. It replies to `/start`, `/help`, and other messages
-through a PostgreSQL outbox, retrying failed Telegram sends. Workout, nutrition,
-fasting, LLM, and vision processing remain subsequent MVP work.
+through a PostgreSQL outbox, retrying failed Telegram sends. Text describing a
+completed strength workout is extracted by the DigitalOcean Agent endpoint and
+saved only after the user confirms the preview. Nutrition, fasting, and vision
+processing remain subsequent MVP work.
 
 ### Local configuration
 
@@ -48,8 +50,12 @@ active while the worker is idle.
 `/health/live` checks that the web process responds. `/health/ready` checks
 PostgreSQL and Redis. `/health/metrics` reports queue depth, worker counts,
 inbound deduplications, and failed outbox count. Set `TELEGRAM_BOT_TOKEN` as an
-encrypted runtime secret on the worker. LLM/vision credentials are not required
-until those adapters are implemented.
+encrypted runtime secret on the worker. Set `LLM_AGENT_ENDPOINT` to the
+DigitalOcean Agent endpoint and `LLM_API_KEY` to its Agent Access Key; keep the
+key encrypted on the worker. The LLM extracts completed strength-training sets
+only. The bot shows a preview with Confirm/Cancel buttons, and writes sets only
+after the user confirms. Drafts expire after 30 minutes. Cardio, nutrition,
+fasting, and vision processing remain subsequent MVP work.
 
 ### DigitalOcean App Platform
 
@@ -57,11 +63,17 @@ until those adapters are implemented.
 to `siddheshdhuri/rnr` on `main`. Set `DATABASE_URL` and `REDIS_URL` as
 encrypted secrets on both components. Set `TELEGRAM_WEBHOOK_SECRET` as an
 encrypted API secret and `TELEGRAM_BOT_TOKEN` as an encrypted worker secret.
+Set `LLM_AGENT_ENDPOINT` as a worker runtime variable and `LLM_API_KEY` as an
+encrypted worker secret.
 Use the private connection strings and configure database trusted sources/VPC
 access for the app components. The app region is `lon` (DigitalOcean LON1).
 Outbox delivery retries with increasing delays and marks messages failed after
 eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
 message but the response is lost, a retry can send a duplicate.
+
+Workout confirmation drafts require the latest Alembic migration. Run
+`alembic upgrade head` against the production database before deploying the
+worker code that uses the new table.
 
 The current App Platform spec supports always-on `workers` and scheduled `jobs`
 (`kind: SCHEDULED` with a cron expression and time zone). The Sunday job is

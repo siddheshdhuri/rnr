@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_webhook_secret: SecretStr | None = None
     llm_api_key: SecretStr | None = None
+    llm_agent_endpoint: str | None = None
     llm_model: str | None = None
     vision_api_key: SecretStr | None = None
 
