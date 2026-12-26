@@ -1,4 +1,5 @@
 import logging
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -36,6 +37,8 @@ OUTBOX_MAX_ATTEMPTS = 8
 OUTBOX_RETRY_DELAYS = (30, 120, 600, 1800, 7200, 21600, 43200)
 OUTBOX_SENDING_TIMEOUT = timedelta(minutes=5)
 WORKOUT_DRAFT_TTL = timedelta(minutes=30)
+RECENT_WORKOUT_LIMIT = 5
+WORKOUT_HISTORY_MESSAGE_LIMIT = 3500
 
 
 def _telegram_message(payload: dict[str, object]) -> dict[str, object] | None:
@@ -219,12 +222,29 @@ def process_inbound_event(job_id: str) -> None:
                                 .split("@", maxsplit=1)[0]
                                 .casefold()
                             )
-                            reply = (
-                                _telegram_message_reply(text)
-                                if command == "/start"
-                                else _telegram_message_reply(None)
-                            )
-                            _add_text_outbox(session, user_id, chat_id, reply)
+                            if command == "/workouts" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, view recent workouts in a private chat with RNR.",
+                                )
+                            elif command == "/workouts":
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    _recent_workouts_reply(session, user_id),
+                                )
+                            else:
+                                reply = (
+                                    _telegram_message_reply(text)
+                                    if command == "/start"
+                                    else _telegram_message_reply(None)
+                                )
+                                _add_text_outbox(session, user_id, chat_id, reply)
                         elif isinstance(chat, dict) and chat.get("type") != "private":
                             _add_text_outbox(
                                 session,
@@ -283,6 +303,72 @@ def _add_text_outbox(
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     session.add(OutboxMessage(user_id=user_id, provider="telegram", payload=payload))
+
+
+def _recent_workouts_reply(session: Session, user_id: UUID) -> str:
+    workouts = list(
+        session.scalars(
+            select(WorkoutSession)
+            .where(WorkoutSession.user_id == user_id)
+            .order_by(WorkoutSession.created_at.desc())
+            .limit(RECENT_WORKOUT_LIMIT)
+        )
+    )
+    if not workouts:
+        return "No workouts saved yet. Log a workout and confirm it to see it here."
+
+    workout_ids = [workout.id for workout in workouts]
+    sets_by_workout: dict[UUID, dict[str, list[WorkoutSet]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    sets = session.scalars(
+        select(WorkoutSet)
+        .where(WorkoutSet.session_id.in_(workout_ids))
+        .order_by(WorkoutSet.session_id, WorkoutSet.exercise, WorkoutSet.set_number)
+    )
+    for workout_set in sets:
+        sets_by_workout[workout_set.session_id][workout_set.exercise].append(
+            workout_set
+        )
+
+    blocks: list[str] = []
+    for workout in workouts:
+        logged_at = workout.started_at or workout.created_at
+        lines = [logged_at.strftime("%Y-%m-%d")]
+        exercises = sets_by_workout[workout.id]
+        if not exercises:
+            lines.append("No set details saved.")
+        for exercise, exercise_sets in exercises.items():
+            set_details = []
+            for workout_set in exercise_sets:
+                if workout_set.weight is None:
+                    weight = "bodyweight / unspecified"
+                else:
+                    unit = workout_set.weight_unit or "unit not recorded"
+                    weight = f"{workout_set.weight:g} {unit}"
+                reps = (
+                    f"{workout_set.reps} reps"
+                    if workout_set.reps is not None
+                    else "reps not recorded"
+                )
+                set_details.append(f"{reps} @ {weight}")
+            lines.append(
+                    f"{exercise}: {len(exercise_sets)} sets - " + "; ".join(set_details)
+            )
+        blocks.append("\n".join(lines))
+
+    reply = "Recent workouts:\n\n"
+    displayed = 0
+    for block in blocks:
+        separator = "\n\n" if displayed else ""
+        if len(reply) + len(separator) + len(block) > WORKOUT_HISTORY_MESSAGE_LIMIT:
+            break
+        reply += separator + block
+        displayed += 1
+    omitted = len(blocks) - displayed
+    if omitted:
+        reply += f"\n\n{omitted} older workout(s) omitted to fit this message."
+    return reply
 
 
 def _pending_workout_correction(
@@ -351,8 +437,8 @@ def _handle_workout_message(
             session,
             user_id,
             chat_id,
-            "I couldn't confidently understand the sets and reps. Nothing was saved. "
-            "Please resend the workout with those details.",
+            "I couldn't confidently identify the exercises, sets, and reps. Nothing was saved. "
+            "Could you clarify those details? Weights are optional.",
         )
         return
 

@@ -22,16 +22,27 @@ class WorkoutExtractionTests(unittest.TestCase):
                             {"reps": 8, "weight": 60, "weight_unit": "kilograms"},
                             {"reps": 6, "weight": None, "weight_unit": None},
                         ],
-                    }
+                    },
+                    {
+                        "name": "Dumbbell curl",
+                        "sets": [{"reps": 10, "weight": 20, "weight_unit": "pounds"}],
+                    },
+                    {
+                        "name": "Pull-up",
+                        "sets": [{"reps": 8, "weight": None, "weight_unit": None}],
+                    },
                 ],
             }
         )
 
         self.assertEqual(extraction.exercises[0].name, "Bench press")
         self.assertEqual(extraction.exercises[0].sets[0].weight_unit, "kg")
+        self.assertEqual(extraction.exercises[1].sets[0].weight_unit, "lb")
         preview = format_workout_preview(extraction.exercises)
         self.assertIn("8 reps @ 60 kg", preview)
         self.assertIn("6 reps @ bodyweight / unspecified weight", preview)
+        self.assertIn("10 reps @ 20 lb", preview)
+        self.assertIn("Pull-up: 8 reps @ bodyweight / unspecified weight", preview)
 
     def test_rejects_inconsistent_or_unbounded_extraction(self) -> None:
         with self.assertRaises(ValidationError):

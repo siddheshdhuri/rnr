@@ -10,8 +10,9 @@ retryable `503`. The worker resolves Telegram identities and creates the
 initial profile/link rows. It replies to `/start`, `/help`, and other messages
 through a PostgreSQL outbox, retrying failed Telegram sends. Text describing a
 completed strength workout is extracted by the DigitalOcean Agent endpoint and
-saved only after the user confirms the preview. Nutrition, fasting, and vision
-processing remain subsequent MVP work.
+saved only after the user confirms the preview. The private-chat `/workouts`
+command shows recent confirmed sessions and their set details. Nutrition,
+fasting, and vision processing remain subsequent MVP work.
 
 ### Local configuration
 

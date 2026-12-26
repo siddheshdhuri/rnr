@@ -11,6 +11,7 @@ from app.core.workout import WorkoutExtraction
 from app.db.models import (
     AgentJob,
     Base,
+    ChannelUserLink,
     InboundEvent,
     OutboxMessage,
     WorkoutDraft,
@@ -98,6 +99,148 @@ class OutboxDeliveryTests(unittest.TestCase):
         self.assertEqual(messages[0].payload["chat_id"], "789")
         self.assertIn("Welcome to RNR!", messages[0].payload["text"])
         send_message.assert_called_once()
+
+    def test_workouts_command_explains_empty_history(self) -> None:
+        start_job = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/start",
+                },
+            }
+        )
+        with patch("app.worker.send_message", return_value="41"):
+            process_inbound_event(start_job)
+
+        workouts_job = self._create_inbound_job(
+            {
+                "update_id": 124,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/workouts",
+                },
+            },
+            "124",
+        )
+        with patch("app.worker.send_message", return_value="42"), patch(
+            "app.worker.extract_workout"
+        ) as extract:
+            process_inbound_event(workouts_job)
+
+        reply = next(
+            message.payload["text"]
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "42"
+        )
+        self.assertIn("No workouts saved yet", reply)
+        extract.assert_not_called()
+
+    def test_workouts_command_lists_recent_sessions_and_is_private(self) -> None:
+        start_job = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/start",
+                },
+            }
+        )
+        with patch("app.worker.send_message", return_value="41"):
+            process_inbound_event(start_job)
+
+        with self.session_factory() as session:
+            link = session.scalar(
+                select(ChannelUserLink).where(
+                    ChannelUserLink.provider == "telegram",
+                    ChannelUserLink.provider_user_id == "456",
+                    ChannelUserLink.provider_chat_id == "789",
+                )
+            )
+            user_id = link.user_id
+
+        with self.session_factory() as session:
+            with session.begin():
+                now = datetime.now(UTC)
+                for days_ago in range(6):
+                    logged_at = now - timedelta(days=days_ago)
+                    workout = WorkoutSession(
+                        user_id=user_id,
+                        started_at=logged_at,
+                        created_at=logged_at,
+                    )
+                    session.add(workout)
+                    session.flush()
+                    session.add(
+                        WorkoutSet(
+                            session_id=workout.id,
+                            exercise=f"Exercise {days_ago}",
+                            set_number=1,
+                            reps=8,
+                            weight=40,
+                            weight_unit="kg",
+                        )
+                    )
+                    if days_ago == 0:
+                        session.add(
+                            WorkoutSet(
+                                session_id=workout.id,
+                                exercise="Exercise 0",
+                                set_number=2,
+                                reps=6,
+                                weight=None,
+                                weight_unit=None,
+                            )
+                        )
+
+        workouts_job = self._create_inbound_job(
+            {
+                "update_id": 124,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/workouts@rnr_test_bot",
+                },
+            },
+            "124",
+        )
+        with patch("app.worker.send_message", return_value="42"):
+            process_inbound_event(workouts_job)
+        reply = next(
+            message.payload["text"]
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "42"
+        )
+        self.assertIn("Recent workouts:", reply)
+        self.assertIn("Exercise 0: 2 sets", reply)
+        self.assertIn("8 reps @ 40 kg", reply)
+        self.assertIn("6 reps @ bodyweight / unspecified", reply)
+        self.assertIn("Exercise 4", reply)
+        self.assertNotIn("Exercise 5", reply)
+
+        group_job = self._create_inbound_job(
+            {
+                "update_id": 125,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": -100, "type": "group"},
+                    "text": "/workouts",
+                },
+            },
+            "125",
+        )
+        with patch("app.worker.send_message", return_value="43"):
+            process_inbound_event(group_job)
+        group_reply = next(
+            message.payload["text"]
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "43"
+        )
+        self.assertIn("view recent workouts in a private chat", group_reply)
+        self.assertNotIn("Exercise 0", group_reply)
 
     def test_failed_send_is_persisted_and_retried_when_due(self) -> None:
         job_id = self._create_inbound_job(
@@ -229,6 +372,40 @@ class OutboxDeliveryTests(unittest.TestCase):
         answer_callback.assert_called_once_with("callback-1", "Workout saved.")
         remove_keyboard.assert_called_once_with("789", 51)
 
+        repeated_callback_job = self._create_inbound_job(
+            {
+                "update_id": 125,
+                "callback_query": {
+                    "id": "callback-1-repeated",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 51,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:confirm:{draft.id}",
+                },
+            },
+            "125",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as repeated_answer,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(repeated_callback_job)
+        with self.session_factory() as session:
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                1,
+            )
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSet)),
+                3,
+            )
+        repeated_answer.assert_called_once_with(
+            "callback-1-repeated",
+            "This workout preview has expired or was already handled.",
+        )
+
     def test_cancel_button_discards_draft_without_saving(self) -> None:
         job_id = self._create_inbound_job(
             {
@@ -289,6 +466,117 @@ class OutboxDeliveryTests(unittest.TestCase):
                 0,
             )
         answer_callback.assert_called_once_with("callback-2", "Canceled. Nothing was saved.")
+
+    def test_expired_confirmation_discards_draft_without_saving(self) -> None:
+        job_id = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "I did squats for 3 sets of 10",
+                },
+            }
+        )
+        extraction = WorkoutExtraction.model_validate(
+            {
+                "status": "workout",
+                "exercises": [
+                    {
+                        "name": "Squat",
+                        "sets": [{"reps": 10, "weight": None, "weight_unit": None}],
+                    }
+                ],
+            }
+        )
+        with (
+            patch("app.worker.extract_workout", return_value=extraction),
+            patch("app.worker.send_message", return_value="53"),
+        ):
+            process_inbound_event(job_id)
+
+        with self.session_factory() as session:
+            draft = session.scalar(select(WorkoutDraft))
+            draft_id = draft.id
+        with self.session_factory() as session:
+            with session.begin():
+                draft = session.get(WorkoutDraft, draft_id)
+                draft.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+        callback_job = self._create_inbound_job(
+            {
+                "update_id": 124,
+                "callback_query": {
+                    "id": "expired-callback",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 53,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:confirm:{draft_id}",
+                },
+            },
+            "124",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(callback_job)
+
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(WorkoutDraft)))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                0,
+            )
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSet)),
+                0,
+            )
+        answer_callback.assert_called_once_with(
+            "expired-callback",
+            "This workout preview expired. Nothing was saved.",
+        )
+
+    def test_unclear_workout_requests_clarification_without_creating_preview(self) -> None:
+        job_id = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "I did a workout at the gym",
+                },
+            }
+        )
+        extraction = WorkoutExtraction.model_validate(
+            {"status": "needs_clarification", "exercises": []}
+        )
+        with (
+            patch("app.worker.extract_workout", return_value=extraction),
+            patch("app.worker.send_message", return_value="54"),
+        ):
+            process_inbound_event(job_id)
+
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(WorkoutDraft)))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                0,
+            )
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSet)),
+                0,
+            )
+            reply = session.scalar(
+                select(OutboxMessage).where(
+                    OutboxMessage.provider_message_id == "54"
+                )
+            )
+        self.assertIn("Could you clarify", reply.payload["text"])
+        self.assertIn("Weights are optional", reply.payload["text"])
+        self.assertNotIn("reply_markup", reply.payload)
 
     def test_correction_updates_preview_and_invalidates_old_confirmation_button(self) -> None:
         initial_job = self._create_inbound_job(
