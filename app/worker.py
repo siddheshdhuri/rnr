@@ -1,11 +1,11 @@
 import logging
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
 from redis.exceptions import RedisError
 from rq import Worker
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -39,6 +39,7 @@ OUTBOX_SENDING_TIMEOUT = timedelta(minutes=5)
 WORKOUT_DRAFT_TTL = timedelta(minutes=30)
 RECENT_WORKOUT_LIMIT = 5
 WORKOUT_HISTORY_MESSAGE_LIMIT = 3500
+SUMMARY_MESSAGE_LIMIT = 3500
 
 
 def _telegram_message(payload: dict[str, object]) -> dict[str, object] | None:
@@ -62,12 +63,14 @@ def _telegram_message_reply(text: str | None) -> str:
             "Welcome to RNR! I can log completed strength workouts. Send one in "
             "your own words; I will show you the details and ask before saving. "
             "You can send a correction while a preview is pending. "
+            "Use /workouts for recent sessions or /summary for your weekly activity. "
             "Nutrition and fasting logs are not available yet."
         )
     return (
         "Send a completed strength workout in your own words. I will show a "
         "preview with Confirm and Cancel buttons; nothing is saved before you confirm. "
-        "If the preview has a mistake, send a correction and I will show an updated preview."
+        "If the preview has a mistake, send a correction and I will show an updated preview. "
+        "Use /workouts for recent sessions or /summary for your weekly activity."
     )
 
 
@@ -231,12 +234,28 @@ def process_inbound_event(job_id: str) -> None:
                                     chat_id,
                                     "For privacy, view recent workouts in a private chat with RNR.",
                                 )
+                            elif command == "/summary" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, view your workout summary in a private chat with RNR.",
+                                )
                             elif command == "/workouts":
                                 _add_text_outbox(
                                     session,
                                     user_id,
                                     chat_id,
                                     _recent_workouts_reply(session, user_id),
+                                )
+                            elif command == "/summary":
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    _workout_summary_reply(session, user_id),
                                 )
                             else:
                                 reply = (
@@ -369,6 +388,80 @@ def _recent_workouts_reply(session: Session, user_id: UUID) -> str:
     if omitted:
         reply += f"\n\n{omitted} older workout(s) omitted to fit this message."
     return reply
+
+
+def _workout_summary_reply(session: Session, user_id: UUID) -> str:
+    today = datetime.now(UTC).date()
+    previous_start = datetime(
+        today.year, today.month, today.day, tzinfo=UTC
+    ) - timedelta(days=13)
+    current_start = previous_start + timedelta(days=7)
+    period_end = datetime(today.year, today.month, today.day, tzinfo=UTC) + timedelta(days=1)
+    workout_date = func.coalesce(WorkoutSession.started_at, WorkoutSession.created_at)
+    workouts = list(
+        session.scalars(
+            select(WorkoutSession)
+            .where(
+                WorkoutSession.user_id == user_id,
+                workout_date >= previous_start,
+                workout_date < period_end,
+            )
+        )
+    )
+
+    sessions_by_day: dict[date, int] = defaultdict(int)
+    sets_by_session: dict[UUID, int] = defaultdict(int)
+    workout_ids = [workout.id for workout in workouts]
+    if workout_ids:
+        for workout_id in session.scalars(
+            select(WorkoutSet.session_id).where(WorkoutSet.session_id.in_(workout_ids))
+        ):
+            sets_by_session[workout_id] += 1
+
+    current_workouts = 0
+    previous_workouts = 0
+    current_sets = 0
+    previous_sets = 0
+    for workout in workouts:
+        logged_at = workout.started_at or workout.created_at
+        if logged_at.tzinfo is None:
+            logged_at = logged_at.replace(tzinfo=UTC)
+        logged_day = logged_at.date()
+        sessions_by_day[logged_day] += 1
+        set_count = sets_by_session[workout.id]
+        if logged_day >= current_start.date():
+            current_workouts += 1
+            current_sets += set_count
+        else:
+            previous_workouts += 1
+            previous_sets += set_count
+
+    lines = [
+        "Workout summary (last 7 days, UTC)",
+        f"Workouts: {current_workouts} ({_period_change(current_workouts, previous_workouts)} vs prior 7 days)",
+        f"Sets: {current_sets} ({_period_change(current_sets, previous_sets)} vs prior 7 days)",
+        "",
+        "Workouts per day:",
+    ]
+    for day_offset in range(7):
+        day = current_start.date() + timedelta(days=day_offset)
+        count = sessions_by_day[day]
+        bar = "█" * min(count, 12)
+        lines.append(f"{day:%a %b %d} | {bar or '-'} {count}")
+
+    reply = "\n".join(lines)
+    if len(reply) > SUMMARY_MESSAGE_LIMIT:
+        raise ValueError("Workout summary exceeded Telegram message limit")
+    return reply
+
+
+def _period_change(current: int, previous: int) -> str:
+    difference = current - previous
+    if difference > 0:
+        return f"+{difference}"
+    if difference == 0:
+        return "no change"
+    return str(difference)
 
 
 def _pending_workout_correction(

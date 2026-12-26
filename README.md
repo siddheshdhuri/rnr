@@ -11,8 +11,10 @@ initial profile/link rows. It replies to `/start`, `/help`, and other messages
 through a PostgreSQL outbox, retrying failed Telegram sends. Text describing a
 completed strength workout is extracted by the DigitalOcean Agent endpoint and
 saved only after the user confirms the preview. The private-chat `/workouts`
-command shows recent confirmed sessions and their set details. Nutrition,
-fasting, and vision processing remain subsequent MVP work.
+command shows recent confirmed sessions and their set details. The private-chat
+`/summary` command reports workouts and sets for the last seven UTC calendar days,
+compares them with the preceding seven days, and includes a text chart of workouts
+per day. Nutrition, fasting, and vision processing remain subsequent MVP work.
 
 ### Local configuration
 

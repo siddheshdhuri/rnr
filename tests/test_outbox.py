@@ -242,6 +242,138 @@ class OutboxDeliveryTests(unittest.TestCase):
         self.assertIn("view recent workouts in a private chat", group_reply)
         self.assertNotIn("Exercise 0", group_reply)
 
+    def test_summary_command_reports_weekly_workouts_sets_and_text_chart(self) -> None:
+        start_job = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/start",
+                },
+            }
+        )
+        with patch("app.worker.send_message", return_value="41"):
+            process_inbound_event(start_job)
+
+        with self.session_factory() as session:
+            link = session.scalar(
+                select(ChannelUserLink).where(
+                    ChannelUserLink.provider == "telegram",
+                    ChannelUserLink.provider_user_id == "456",
+                    ChannelUserLink.provider_chat_id == "789",
+                )
+            )
+            user_id = link.user_id
+        now = datetime.now(UTC)
+        session_data = ((0, 2), (0, 1), (3, 1), (8, 2), (12, 1))
+        with self.session_factory() as session:
+            with session.begin():
+                for days_ago, set_count in session_data:
+                    logged_at = now - timedelta(days=days_ago)
+                    workout = WorkoutSession(
+                        user_id=user_id,
+                        started_at=logged_at,
+                        created_at=logged_at,
+                    )
+                    session.add(workout)
+                    session.flush()
+                    for set_number in range(1, set_count + 1):
+                        session.add(
+                            WorkoutSet(
+                                session_id=workout.id,
+                                exercise="Bench press",
+                                set_number=set_number,
+                                reps=8,
+                                weight=40,
+                                weight_unit="kg",
+                            )
+                        )
+
+        summary_job = self._create_inbound_job(
+            {
+                "update_id": 124,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/summary@rnr_test_bot",
+                },
+            },
+            "124",
+        )
+        with patch("app.worker.send_message", return_value="42"), patch(
+            "app.worker.extract_workout"
+        ) as extract:
+            process_inbound_event(summary_job)
+
+        summary = next(
+            message.payload["text"]
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "42"
+        )
+        self.assertIn("Workout summary (last 7 days, UTC)", summary)
+        self.assertIn("Workouts: 3 (+1 vs prior 7 days)", summary)
+        self.assertIn("Sets: 4 (+1 vs prior 7 days)", summary)
+        self.assertIn(f"{now:%a %b %d} | ██ 2", summary)
+        self.assertIn(f"{(now.date() - timedelta(days=3)):%a %b %d} | █ 1", summary)
+        extract.assert_not_called()
+
+    def test_empty_summary_reports_zeros_and_group_chat_is_private(self) -> None:
+        private_start_job = self._create_inbound_job(
+            {
+                "update_id": 123,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/start",
+                },
+            }
+        )
+        with patch("app.worker.send_message", return_value="41"):
+            process_inbound_event(private_start_job)
+
+        summary_job = self._create_inbound_job(
+            {
+                "update_id": 124,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/summary",
+                },
+            },
+            "124",
+        )
+        with patch("app.worker.send_message", return_value="42"):
+            process_inbound_event(summary_job)
+        summary = next(
+            message.payload["text"]
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "42"
+        )
+        self.assertIn("Workouts: 0 (no change vs prior 7 days)", summary)
+        self.assertIn("Sets: 0 (no change vs prior 7 days)", summary)
+        self.assertEqual(summary.count("| - 0"), 7)
+
+        group_job = self._create_inbound_job(
+            {
+                "update_id": 125,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": -100, "type": "group"},
+                    "text": "/summary",
+                },
+            },
+            "125",
+        )
+        with patch("app.worker.send_message", return_value="43"):
+            process_inbound_event(group_job)
+        group_reply = next(
+            message.payload["text"]
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "43"
+        )
+        self.assertIn("view your workout summary in a private chat", group_reply)
+
     def test_failed_send_is_persisted_and_retried_when_due(self) -> None:
         job_id = self._create_inbound_job(
             {
