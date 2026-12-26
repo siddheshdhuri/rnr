@@ -6,7 +6,7 @@ from unittest.mock import patch
 import httpx
 from pydantic import SecretStr, ValidationError
 
-from app.adapters.llm import WorkoutExtractionError, extract_workout
+from app.adapters.llm import WorkoutExtractionError, correct_workout, extract_workout
 from app.core.workout import WorkoutExtraction, format_workout_preview
 
 
@@ -79,6 +79,52 @@ class WorkoutExtractionTests(unittest.TestCase):
         self.assertEqual(
             post.call_args.kwargs["headers"]["Authorization"],
             "Bearer test-agent-access-key",
+        )
+
+    def test_sends_current_workout_with_correction_request(self) -> None:
+        output = {
+            "status": "workout",
+            "exercises": [
+                {
+                    "name": "Bench press",
+                    "sets": [{"reps": 8, "weight": 42.5, "weight_unit": "kg"}],
+                }
+            ],
+        }
+        response = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(output)}}]},
+        )
+        settings = SimpleNamespace(
+            llm_api_key=SecretStr("test-agent-access-key"),
+            llm_agent_endpoint="https://agent.example",
+        )
+        current = WorkoutExtraction.model_validate(
+            {
+                "status": "workout",
+                "exercises": [
+                    {
+                        "name": "Bench press",
+                        "sets": [{"reps": 8, "weight": 40, "weight_unit": "kg"}],
+                    }
+                ],
+            }
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=response) as post,
+        ):
+            updated = correct_workout(
+                "Bench was 42.5 kg, not 40 kg", current.exercises
+            )
+
+        self.assertEqual(updated.exercises[0].sets[0].weight, 42.5)
+        messages = post.call_args.kwargs["json"]["messages"]
+        correction_request = json.loads(messages[1]["content"])
+        self.assertEqual(correction_request["correction"], "Bench was 42.5 kg, not 40 kg")
+        self.assertEqual(
+            correction_request["current_workout"][0]["sets"][0]["weight"],
+            40,
         )
 
     def test_invalid_agent_response_fails_without_echoing_workout_text(self) -> None:

@@ -1,6 +1,6 @@
 import logging
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from redis.exceptions import RedisError
 from rq import Worker
@@ -8,7 +8,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.adapters.llm import WorkoutExtractionError, extract_workout
+from app.adapters.llm import WorkoutExtractionError, correct_workout, extract_workout
 from app.adapters.telegram import (
     TelegramDeliveryError,
     answer_callback_query,
@@ -16,7 +16,7 @@ from app.adapters.telegram import (
     send_message,
 )
 from app.core.config import get_settings
-from app.core.workout import WorkoutExtraction, format_workout_preview
+from app.core.workout import ExerciseDraft, WorkoutExtraction, format_workout_preview
 from app.db.models import (
     AgentJob,
     ChannelUserLink,
@@ -58,11 +58,13 @@ def _telegram_message_reply(text: str | None) -> str:
         return (
             "Welcome to RNR! I can log completed strength workouts. Send one in "
             "your own words; I will show you the details and ask before saving. "
+            "You can send a correction while a preview is pending. "
             "Nutrition and fasting logs are not available yet."
         )
     return (
         "Send a completed strength workout in your own words. I will show a "
-        "preview with Confirm and Cancel buttons; nothing is saved before you confirm."
+        "preview with Confirm and Cancel buttons; nothing is saved before you confirm. "
+        "If the preview has a mistake, send a correction and I will show an updated preview."
     )
 
 
@@ -122,6 +124,8 @@ def process_inbound_event(job_id: str) -> None:
 
     extraction: WorkoutExtraction | None = None
     extraction_failed = False
+    correction_draft_id: UUID | None = None
+    correction_exercises: list[ExerciseDraft] | None = None
     text = _message_text(payload)
     if (
         _telegram_callback(payload) is None
@@ -129,8 +133,15 @@ def process_inbound_event(job_id: str) -> None:
         and text
         and not _is_command(text)
     ):
+        with session_factory() as session:
+            correction_target = _pending_workout_correction(session, payload)
+        if correction_target is not None:
+            correction_draft_id, correction_exercises = correction_target
         try:
-            extraction = extract_workout(text)
+            if correction_exercises is not None:
+                extraction = correct_workout(text, correction_exercises)
+            else:
+                extraction = extract_workout(text)
         except WorkoutExtractionError:
             extraction_failed = True
 
@@ -222,12 +233,17 @@ def process_inbound_event(job_id: str) -> None:
                                 "For privacy, send workout details in a private chat with RNR.",
                             )
                         elif extraction_failed:
-                            _add_text_outbox(
-                                session,
-                                user_id,
-                                chat_id,
-                                "I couldn't safely process that workout right now. Please try again.",
-                            )
+                            if correction_draft_id is not None:
+                                _handle_workout_correction(
+                                    session, user_id, chat_id, correction_draft_id, None
+                                )
+                            else:
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "I couldn't safely process that workout right now. Please try again.",
+                                )
                         elif extraction is None:
                             _add_text_outbox(
                                 session,
@@ -235,6 +251,14 @@ def process_inbound_event(job_id: str) -> None:
                                 chat_id,
                                 "Send a completed strength workout in your own words. "
                                 "I will show a preview before saving.",
+                            )
+                        elif correction_draft_id is not None:
+                            _handle_workout_correction(
+                                session,
+                                user_id,
+                                chat_id,
+                                correction_draft_id,
+                                extraction,
                             )
                         else:
                             _handle_workout_message(session, user_id, chat_id, extraction)
@@ -259,6 +283,52 @@ def _add_text_outbox(
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     session.add(OutboxMessage(user_id=user_id, provider="telegram", payload=payload))
+
+
+def _pending_workout_correction(
+    session: Session, payload: dict[str, object]
+) -> tuple[UUID, list[ExerciseDraft]] | None:
+    identity = _telegram_identity(payload)
+    if identity is None:
+        return None
+    provider_user_id, provider_chat_id = identity
+    if provider_chat_id is None:
+        return None
+    link = session.scalar(
+        select(ChannelUserLink).where(
+            ChannelUserLink.provider == "telegram",
+            ChannelUserLink.provider_user_id == provider_user_id,
+            ChannelUserLink.provider_chat_id == provider_chat_id,
+        )
+    )
+    if link is None:
+        return None
+    draft = session.scalar(
+        select(WorkoutDraft).where(WorkoutDraft.user_id == link.user_id)
+    )
+    if draft is None or _is_expired(draft.expires_at):
+        return None
+    extraction = WorkoutExtraction.model_validate(
+        {"status": "workout", "exercises": draft.exercises}
+    )
+    return draft.id, extraction.exercises
+
+
+def _workout_reply_markup(draft_id: UUID) -> dict[str, object]:
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "Confirm & save",
+                    "callback_data": f"workout:confirm:{draft_id}",
+                },
+                {
+                    "text": "Cancel",
+                    "callback_data": f"workout:cancel:{draft_id}",
+                },
+            ]
+        ]
+    }
 
 
 def _handle_workout_message(
@@ -310,27 +380,66 @@ def _handle_workout_message(
     )
     session.add(draft)
     session.flush()
-    reply_markup: dict[str, object] = {
-        "inline_keyboard": [
-            [
-                {
-                    "text": "Confirm & save",
-                    "callback_data": f"workout:confirm:{draft.id}",
-                },
-                {
-                    "text": "Cancel",
-                    "callback_data": f"workout:cancel:{draft.id}",
-                },
-            ]
-        ]
-    }
     _add_text_outbox(
         session,
         user_id,
         chat_id,
         format_workout_preview(extraction.exercises),
-        reply_markup,
+        _workout_reply_markup(draft.id),
     )
+
+
+def _handle_workout_correction(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    draft_id: UUID,
+    extraction: WorkoutExtraction | None,
+) -> None:
+    draft = session.scalar(
+        select(WorkoutDraft)
+        .where(WorkoutDraft.id == draft_id, WorkoutDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if draft is None:
+        reply = "That preview is no longer active. Send the workout again to start a new draft."
+    elif _is_expired(draft.expires_at):
+        session.delete(draft)
+        reply = "That workout preview expired. Nothing was changed or saved."
+    elif extraction is None:
+        reply = "I couldn't process that correction right now. Your preview is unchanged; please try again."
+    elif extraction.status == "not_workout":
+        reply = "I couldn't identify a workout correction. Your preview is unchanged; send a correction or use its buttons."
+    elif extraction.status == "needs_clarification":
+        reply = (
+            "I couldn't confidently apply that correction. Your preview is unchanged. "
+            "Please clarify the change."
+        )
+    else:
+        original_created_at = draft.created_at
+        original_expires_at = draft.expires_at
+        session.delete(draft)
+        session.flush()
+        updated_draft = WorkoutDraft(
+            id=uuid4(),
+            user_id=user_id,
+            exercises=[
+                exercise.model_dump(mode="json") for exercise in extraction.exercises
+            ],
+            created_at=original_created_at,
+            expires_at=original_expires_at,
+        )
+        session.add(updated_draft)
+        session.flush()
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            format_workout_preview(extraction.exercises, updated=True),
+            _workout_reply_markup(updated_draft.id),
+        )
+        return
+    _add_text_outbox(session, user_id, chat_id, reply)
 
 
 def _handle_workout_callback(

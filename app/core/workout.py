@@ -72,8 +72,11 @@ class WorkoutExtraction(BaseModel):
         return self
 
 
-def format_workout_preview(exercises: list[ExerciseDraft]) -> str:
-    lines = ["Please confirm this workout:"]
+def format_workout_preview(
+    exercises: list[ExerciseDraft], *, updated: bool = False
+) -> str:
+    header = "Updated workout preview:" if updated else "Please confirm this workout:"
+    lines = [header]
     for exercise in exercises:
         set_summaries = []
         for workout_set in exercise.sets:

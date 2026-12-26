@@ -54,8 +54,10 @@ encrypted runtime secret on the worker. Set `LLM_AGENT_ENDPOINT` to the
 DigitalOcean Agent endpoint and `LLM_API_KEY` to its Agent Access Key; keep the
 key encrypted on the worker. The LLM extracts completed strength-training sets
 only. The bot shows a preview with Confirm/Cancel buttons, and writes sets only
-after the user confirms. Drafts expire after 30 minutes. Cardio, nutrition,
-fasting, and vision processing remain subsequent MVP work.
+after the user confirms. Users can send a correction while a preview is pending;
+RNR replaces it with an updated preview and invalidates the old buttons. Drafts
+expire after 30 minutes. Cardio, nutrition, fasting, and vision processing remain
+subsequent MVP work.
 
 ### DigitalOcean App Platform
 
