@@ -73,6 +73,21 @@ class WorkoutSet(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class NutritionDraft(Base):
+    __tablename__ = "nutrition_drafts"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_nutrition_drafts_user_id"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    description: Mapped[str] = mapped_column(String(1000))
+    calories: Mapped[int] = mapped_column(Integer)
+    protein_grams: Mapped[float]
+    carbohydrates_grams: Mapped[float]
+    fat_grams: Mapped[float]
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class FastingLog(Base):
     __tablename__ = "fasting_logs"
 

@@ -10,7 +10,14 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.adapters.llm import WorkoutExtractionError, correct_workout, extract_workout
+from app.adapters.llm import (
+    NutritionExtractionError,
+    WorkoutExtractionError,
+    correct_nutrition,
+    correct_workout,
+    extract_nutrition,
+    extract_workout,
+)
 from app.adapters.telegram import (
     TelegramDeliveryError,
     answer_callback_query,
@@ -18,6 +25,7 @@ from app.adapters.telegram import (
     send_message,
 )
 from app.core.config import get_settings
+from app.core.nutrition import NutritionExtraction, nutrition_preview
 from app.core.workout import (
     ExerciseDraft,
     WorkoutExtraction,
@@ -28,6 +36,8 @@ from app.db.models import (
     AgentJob,
     ChannelUserLink,
     InboundEvent,
+    NutritionDraft,
+    NutritionLog,
     OutboxMessage,
     UserProfile,
     WorkoutDraft,
@@ -59,11 +69,7 @@ def _telegram_callback(payload: dict[str, object]) -> dict[str, object] | None:
 
 
 def _telegram_message_reply(text: str | None) -> str:
-    command = (
-        text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].casefold()
-        if text
-        else ""
-    )
+    command = _command_name(text) if text else ""
     if command == "/start":
         return (
             "Welcome to RNR! I can log completed strength workouts. Send one in "
@@ -71,12 +77,13 @@ def _telegram_message_reply(text: str | None) -> str:
             "You can send a correction while a preview is pending. "
             "Use /workouts to view, edit, or delete recent sessions, or /summary "
             "for your weekly activity. "
-            "Nutrition and fasting logs are not available yet."
+            "Use /meal followed by a food description to estimate and log nutrition."
         )
     return (
         "Send a completed strength workout in your own words. I will show a "
         "preview with Confirm and Cancel buttons; nothing is saved before you confirm. "
         "If the preview has a mistake, send a correction and I will show an updated preview. "
+        "Use /meal followed by a food description to estimate and log nutrition. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity."
     )
@@ -96,6 +103,15 @@ def _message_is_private(payload: dict[str, object]) -> bool:
 
 def _is_command(text: str) -> bool:
     return text.lstrip().startswith("/")
+
+
+def _command_name(text: str) -> str:
+    return text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].casefold()
+
+
+def _command_arguments(text: str) -> str:
+    parts = text.split(maxsplit=1)
+    return parts[1].strip() if len(parts) == 2 else ""
 
 
 def _is_expired(expires_at: datetime) -> bool:
@@ -141,7 +157,33 @@ def process_inbound_event(job_id: str) -> None:
     correction_draft_id: UUID | None = None
     correction_exercises: list[ExerciseDraft] | None = None
     text = _message_text(payload)
+    command = _command_name(text) if text and _is_command(text) else None
+    meal_description = _command_arguments(text) if text and command == "/meal" else ""
+    nutrition_extraction: NutritionExtraction | None = None
+    nutrition_extraction_failed = False
+    nutrition_correction_id: UUID | None = None
+    current_nutrition: NutritionExtraction | None = None
     if (
+        _telegram_callback(payload) is None
+        and _message_is_private(payload)
+        and text
+        and command == "/meal"
+        and meal_description
+    ):
+        with session_factory() as session:
+            correction_target = _pending_nutrition_correction(session, payload)
+        if correction_target is not None:
+            nutrition_correction_id, current_nutrition = correction_target
+        try:
+            if current_nutrition is not None:
+                nutrition_extraction = correct_nutrition(
+                    meal_description, current_nutrition
+                )
+            else:
+                nutrition_extraction = extract_nutrition(meal_description)
+        except NutritionExtractionError:
+            nutrition_extraction_failed = True
+    elif (
         _telegram_callback(payload) is None
         and _message_is_private(payload)
         and text
@@ -217,7 +259,14 @@ def process_inbound_event(job_id: str) -> None:
                     )
 
                 if _telegram_callback(event.payload) is not None:
-                    _handle_workout_callback(session, user_id, event.payload)
+                    callback = _telegram_callback(event.payload)
+                    callback_data = callback.get("data") if callback else None
+                    if isinstance(callback_data, str) and callback_data.startswith(
+                        "nutrition:"
+                    ):
+                        _handle_nutrition_callback(session, user_id, event.payload)
+                    else:
+                        _handle_workout_callback(session, user_id, event.payload)
                 else:
                     message = _telegram_message(event.payload)
                     chat = message.get("chat") if message else None
@@ -228,11 +277,6 @@ def process_inbound_event(job_id: str) -> None:
 
                     if chat_id is not None:
                         if text and _is_command(text):
-                            command = (
-                                text.split(maxsplit=1)[0]
-                                .split("@", maxsplit=1)[0]
-                                .casefold()
-                            )
                             if command == "/workouts" and not _message_is_private(
                                 event.payload
                             ):
@@ -269,6 +313,58 @@ def process_inbound_event(job_id: str) -> None:
                                     chat_id,
                                     _workout_summary_reply(session, user_id),
                                 )
+                            elif command == "/meal" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, log meals in a private chat with RNR.",
+                                )
+                            elif command == "/meal":
+                                if not meal_description:
+                                    _add_text_outbox(
+                                        session,
+                                        user_id,
+                                        chat_id,
+                                        "Send a meal description after /meal, including "
+                                        "the amount when you can. Example: /meal 2 eggs "
+                                        "and 2 slices of toast.",
+                                    )
+                                elif nutrition_extraction_failed:
+                                    if nutrition_correction_id is not None:
+                                        _handle_nutrition_correction(
+                                            session,
+                                            user_id,
+                                            chat_id,
+                                            nutrition_correction_id,
+                                            None,
+                                        )
+                                    else:
+                                        _add_text_outbox(
+                                            session,
+                                            user_id,
+                                            chat_id,
+                                            "I couldn't estimate that meal right now. "
+                                            "Please try again.",
+                                        )
+                                elif nutrition_extraction is not None:
+                                    if nutrition_correction_id is not None:
+                                        _handle_nutrition_correction(
+                                            session,
+                                            user_id,
+                                            chat_id,
+                                            nutrition_correction_id,
+                                            nutrition_extraction,
+                                        )
+                                    else:
+                                        _handle_nutrition_message(
+                                            session,
+                                            user_id,
+                                            chat_id,
+                                            nutrition_extraction,
+                                        )
                             else:
                                 reply = (
                                     _telegram_message_reply(text)
@@ -281,7 +377,7 @@ def process_inbound_event(job_id: str) -> None:
                                 session,
                                 user_id,
                                 chat_id,
-                                "For privacy, send workout details in a private chat with RNR.",
+                                "For privacy, send workout or meal details in a private chat with RNR.",
                             )
                         elif extraction_failed:
                             if correction_draft_id is not None:
@@ -631,6 +727,278 @@ def _workout_reply_markup(draft_id: UUID) -> dict[str, object]:
     }
 
 
+def _nutrition_reply_markup(draft_id: UUID) -> dict[str, object]:
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "Confirm & save",
+                    "callback_data": f"nutrition:confirm:{draft_id}",
+                },
+                {
+                    "text": "Cancel",
+                    "callback_data": f"nutrition:cancel:{draft_id}",
+                },
+            ]
+        ]
+    }
+
+
+def _nutrition_extraction(draft: NutritionDraft) -> NutritionExtraction:
+    return NutritionExtraction.model_validate(
+        {
+            "status": "meal",
+            "description": draft.description,
+            "calories": draft.calories,
+            "protein_grams": draft.protein_grams,
+            "carbohydrates_grams": draft.carbohydrates_grams,
+            "fat_grams": draft.fat_grams,
+        }
+    )
+
+
+def _pending_nutrition_correction(
+    session: Session, payload: dict[str, object]
+) -> tuple[UUID, NutritionExtraction] | None:
+    identity = _telegram_identity(payload)
+    if identity is None:
+        return None
+    provider_user_id, provider_chat_id = identity
+    if provider_chat_id is None:
+        return None
+    link = session.scalar(
+        select(ChannelUserLink).where(
+            ChannelUserLink.provider == "telegram",
+            ChannelUserLink.provider_user_id == provider_user_id,
+            ChannelUserLink.provider_chat_id == provider_chat_id,
+        )
+    )
+    if link is None:
+        return None
+    draft = session.scalar(
+        select(NutritionDraft).where(NutritionDraft.user_id == link.user_id)
+    )
+    if draft is None or _is_expired(draft.expires_at):
+        return None
+    return draft.id, _nutrition_extraction(draft)
+
+
+def _handle_nutrition_message(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    extraction: NutritionExtraction,
+) -> None:
+    if extraction.status == "not_meal":
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "I couldn't identify a meal. Nothing was saved. Send /meal with the foods "
+            "and amounts, for example: /meal 2 eggs and 2 slices of toast.",
+        )
+        return
+    if extraction.status == "needs_clarification":
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "I need clearer food or portion details to estimate this responsibly. "
+            "Nothing was saved. Please send /meal with the foods and amounts.",
+        )
+        return
+
+    session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
+    draft = session.scalar(
+        select(NutritionDraft)
+        .where(NutritionDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if draft is not None and _is_expired(draft.expires_at):
+        session.delete(draft)
+        session.flush()
+        draft = None
+    if draft is not None:
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "You already have a meal estimate waiting for confirmation. Use its buttons "
+            "or send /meal followed by a correction.",
+        )
+        return
+
+    assert extraction.description is not None
+    assert extraction.calories is not None
+    assert extraction.protein_grams is not None
+    assert extraction.carbohydrates_grams is not None
+    assert extraction.fat_grams is not None
+    draft = NutritionDraft(
+        user_id=user_id,
+        description=extraction.description,
+        calories=extraction.calories,
+        protein_grams=extraction.protein_grams,
+        carbohydrates_grams=extraction.carbohydrates_grams,
+        fat_grams=extraction.fat_grams,
+        expires_at=datetime.now(UTC) + WORKOUT_DRAFT_TTL,
+    )
+    session.add(draft)
+    session.flush()
+    _add_text_outbox(
+        session,
+        user_id,
+        chat_id,
+        nutrition_preview(extraction),
+        _nutrition_reply_markup(draft.id),
+    )
+
+
+def _handle_nutrition_correction(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    draft_id: UUID,
+    extraction: NutritionExtraction | None,
+) -> None:
+    draft = session.scalar(
+        select(NutritionDraft)
+        .where(NutritionDraft.id == draft_id, NutritionDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if draft is None:
+        reply = "That meal estimate is no longer active. Send /meal again to start a new draft."
+    elif _is_expired(draft.expires_at):
+        session.delete(draft)
+        reply = "That meal estimate expired. Nothing was changed or saved."
+    elif extraction is None:
+        reply = "I couldn't process that correction right now. Your estimate is unchanged; please try again."
+    elif extraction.status == "not_meal":
+        reply = "I couldn't identify a meal correction. Your estimate is unchanged; send a correction or use its buttons."
+    elif extraction.status == "needs_clarification":
+        reply = (
+            "I couldn't confidently apply that correction. Your estimate is unchanged. "
+            "Please clarify the food or portion."
+        )
+    else:
+        assert extraction.description is not None
+        assert extraction.calories is not None
+        assert extraction.protein_grams is not None
+        assert extraction.carbohydrates_grams is not None
+        assert extraction.fat_grams is not None
+        updated_draft = NutritionDraft(
+            id=uuid4(),
+            user_id=user_id,
+            description=extraction.description,
+            calories=extraction.calories,
+            protein_grams=extraction.protein_grams,
+            carbohydrates_grams=extraction.carbohydrates_grams,
+            fat_grams=extraction.fat_grams,
+            created_at=draft.created_at,
+            expires_at=draft.expires_at,
+        )
+        session.delete(draft)
+        session.flush()
+        session.add(updated_draft)
+        session.flush()
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            nutrition_preview(extraction, updated=True),
+            _nutrition_reply_markup(updated_draft.id),
+        )
+        return
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
+def _handle_nutrition_callback(
+    session: Session,
+    user_id: UUID,
+    payload: dict[str, object],
+) -> None:
+    callback = _telegram_callback(payload)
+    if callback is None:
+        return
+    callback_query_id = callback.get("id")
+    data = callback.get("data")
+    if not isinstance(callback_query_id, str):
+        return
+
+    callback_message = callback.get("message")
+    chat = callback_message.get("chat") if isinstance(callback_message, dict) else None
+    is_private_chat = isinstance(chat, dict) and chat.get("type") == "private"
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    message_id = callback_message.get("message_id") if isinstance(callback_message, dict) else None
+    if isinstance(chat_id, bool) or not isinstance(chat_id, (int, str)):
+        chat_id = None
+    chat_id = str(chat_id) if chat_id is not None else None
+    if isinstance(message_id, bool) or not isinstance(message_id, int):
+        message_id = None
+
+    parts = data.split(":") if isinstance(data, str) else []
+    action = parts[1] if len(parts) == 3 and parts[0] == "nutrition" else None
+    try:
+        target_id = UUID(parts[2]) if len(parts) == 3 else None
+    except ValueError:
+        target_id = None
+
+    feedback = "This meal action is invalid."
+    if not is_private_chat:
+        feedback = "For privacy, meal actions are only available in your private chat with RNR."
+    elif action in ("confirm", "cancel") and target_id is not None:
+        draft = session.scalar(
+            select(NutritionDraft)
+            .where(NutritionDraft.id == target_id, NutritionDraft.user_id == user_id)
+            .with_for_update()
+        )
+        if draft is None:
+            feedback = "This meal estimate expired or was already handled."
+        elif _is_expired(draft.expires_at):
+            session.delete(draft)
+            feedback = "This meal estimate expired. Nothing was saved."
+        elif action == "cancel":
+            session.delete(draft)
+            feedback = "Meal canceled. Nothing was saved."
+        else:
+            session.add(
+                NutritionLog(
+                    user_id=user_id,
+                    consumed_at=draft.created_at,
+                    description=draft.description,
+                    calories=draft.calories,
+                    protein_grams=draft.protein_grams,
+                    carbohydrates_grams=draft.carbohydrates_grams,
+                    fat_grams=draft.fat_grams,
+                )
+            )
+            session.delete(draft)
+            feedback = "Meal saved with approximate nutrition estimates."
+
+    session.add(
+        OutboxMessage(
+            user_id=user_id,
+            provider="telegram",
+            payload={
+                "action": "answer_callback_query",
+                "callback_query_id": callback_query_id,
+                "text": feedback,
+            },
+        )
+    )
+    if chat_id is not None and message_id is not None:
+        session.add(
+            OutboxMessage(
+                user_id=user_id,
+                provider="telegram",
+                payload={
+                    "action": "remove_inline_keyboard",
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                },
+            )
+        )
+
+
 def _handle_workout_message(
     session: Session,
     user_id: UUID,
@@ -643,7 +1011,8 @@ def _handle_workout_message(
             user_id,
             chat_id,
             "I can currently log completed strength workouts. Include exercise names, "
-            "sets, reps, and weights when you can.",
+            "sets, reps, and weights when you can. To log food, use /meal with the "
+            "foods and amounts.",
         )
         return
     if extraction.status == "needs_clarification":

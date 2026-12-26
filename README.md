@@ -15,8 +15,12 @@ command shows recent confirmed sessions and their set details. The private-chat
 `/summary` command reports workouts and sets for the last seven UTC calendar days,
 compares them with the preceding seven days, and includes a text chart of workouts
 per day, exercise-level set/rep/weight ranges, and conservative upper/lower body
-set totals. Unrecognized exercise names are listed as unclassified. Nutrition,
-fasting, and vision processing remain subsequent MVP work.
+set totals. Unrecognized exercise names are listed as unclassified.
+`/meal <food and amount>` requests approximate calories and macros from the configured LLM
+adapter, then presents a Confirm/Cancel preview before saving. Ambiguous portions
+ask for clarification; users can correct a pending preview with another `/meal`
+command. Nutrition drafts are separate from workout drafts and expire after 30
+minutes.
 
 ### Local configuration
 
@@ -58,12 +62,11 @@ inbound deduplications, and failed outbox count. Set `TELEGRAM_BOT_TOKEN` as an
 encrypted runtime secret on the worker. Set `LLM_AGENT_ENDPOINT` to the
 DigitalOcean Agent endpoint and `LLM_API_KEY` to its Agent Access Key; keep the
 key encrypted on the worker. The LLM extracts completed strength-training sets
-only. The bot shows a preview with Confirm/Cancel buttons, and writes sets only
-after the user confirms. Users can send a correction while a preview is pending;
-RNR replaces it with an updated preview and invalidates the old buttons. Drafts
-expire after 30 minutes. `/workouts` displays recent confirmed sessions with
-Edit/Delete actions. Edits use a correction and confirmation preview; deletion
-requires a second confirmation. Cardio, nutrition, fasting, and vision processing
+and approximate meal nutrition. Workout and meal data are saved only after
+confirmation; corrections replace the preview and invalidate its old buttons.
+Drafts expire after 30 minutes. `/workouts` displays recent confirmed sessions
+with Edit/Delete actions. Edits use a correction and confirmation preview;
+deletion requires a second confirmation. Cardio, fasting, and vision processing
 remain subsequent MVP work.
 
 ### DigitalOcean App Platform
@@ -80,9 +83,10 @@ Outbox delivery retries with increasing delays and marks messages failed after
 eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
 message but the response is lost, a retry can send a duplicate.
 
-Workout confirmation and edit drafts require Alembic revision
-`0003_workout_edit_drafts`. Run `alembic upgrade head` against the production
-database before deploying the worker code that uses the new draft field.
+Workout confirmation/edit drafts and nutrition confirmation drafts require
+Alembic revisions `0003_workout_edit_drafts` and `0004_nutrition_drafts`. Run
+`alembic upgrade head` against the production database before deploying worker
+code that uses these draft tables.
 
 The current App Platform spec supports always-on `workers` and scheduled `jobs`
 (`kind: SCHEDULED` with a cron expression and time zone). The Sunday job is
