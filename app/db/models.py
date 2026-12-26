@@ -52,6 +52,9 @@ class WorkoutDraft(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    target_session_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("workout_sessions.id")
+    )
     exercises: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

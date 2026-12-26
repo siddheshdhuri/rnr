@@ -43,6 +43,10 @@ class WorkoutExtractionTests(unittest.TestCase):
         self.assertIn("6 reps @ bodyweight / unspecified weight", preview)
         self.assertIn("10 reps @ 20 lb", preview)
         self.assertIn("Pull-up: 8 reps @ bodyweight / unspecified weight", preview)
+        edit_preview = format_workout_preview(
+            extraction.exercises, updated=True, editing_existing=True
+        )
+        self.assertIn("Your saved workout won't change until you confirm", edit_preview)
 
     def test_rejects_inconsistent_or_unbounded_extraction(self) -> None:
         with self.assertRaises(ValidationError):

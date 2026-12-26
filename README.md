@@ -59,8 +59,10 @@ key encrypted on the worker. The LLM extracts completed strength-training sets
 only. The bot shows a preview with Confirm/Cancel buttons, and writes sets only
 after the user confirms. Users can send a correction while a preview is pending;
 RNR replaces it with an updated preview and invalidates the old buttons. Drafts
-expire after 30 minutes. Cardio, nutrition, fasting, and vision processing remain
-subsequent MVP work.
+expire after 30 minutes. `/workouts` displays recent confirmed sessions with
+Edit/Delete actions. Edits use a correction and confirmation preview; deletion
+requires a second confirmation. Cardio, nutrition, fasting, and vision processing
+remain subsequent MVP work.
 
 ### DigitalOcean App Platform
 
@@ -76,9 +78,9 @@ Outbox delivery retries with increasing delays and marks messages failed after
 eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
 message but the response is lost, a retry can send a duplicate.
 
-Workout confirmation drafts require the latest Alembic migration. Run
-`alembic upgrade head` against the production database before deploying the
-worker code that uses the new table.
+Workout confirmation and edit drafts require Alembic revision
+`0003_workout_edit_drafts`. Run `alembic upgrade head` against the production
+database before deploying the worker code that uses the new draft field.
 
 The current App Platform spec supports always-on `workers` and scheduled `jobs`
 (`kind: SCHEDULED` with a cron expression and time zone). The Sunday job is

@@ -73,7 +73,10 @@ class WorkoutExtraction(BaseModel):
 
 
 def format_workout_preview(
-    exercises: list[ExerciseDraft], *, updated: bool = False
+    exercises: list[ExerciseDraft],
+    *,
+    updated: bool = False,
+    editing_existing: bool = False,
 ) -> str:
     header = "Updated workout preview:" if updated else "Please confirm this workout:"
     lines = [header]
@@ -87,5 +90,11 @@ def format_workout_preview(
             )
             set_summaries.append(f"{workout_set.reps} reps @ {weight}")
         lines.append(f"{exercise.name}: " + "; ".join(set_summaries))
-    lines.append("Nothing is saved until you confirm. This draft expires in 30 minutes.")
+    if editing_existing:
+        lines.append(
+            "Your saved workout won't change until you confirm. "
+            "This edit expires in 30 minutes."
+        )
+    else:
+        lines.append("Nothing is saved until you confirm. This draft expires in 30 minutes.")
     return "\n".join(lines)

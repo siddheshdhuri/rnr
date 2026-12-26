@@ -2,6 +2,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import UUID
 
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
@@ -77,6 +78,64 @@ class OutboxDeliveryTests(unittest.TestCase):
     def _outbox_messages(self) -> list[OutboxMessage]:
         with self.session_factory() as session:
             return list(session.scalars(select(OutboxMessage)).all())
+
+    def _create_saved_workout(self) -> tuple[UUID, WorkoutSession]:
+        start_job = self._create_inbound_job(
+            {
+                "update_id": 700,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/start",
+                },
+            },
+            "700",
+        )
+        with patch("app.worker.send_message", return_value="700"):
+            process_inbound_event(start_job)
+
+        with self.session_factory() as session:
+            link = session.scalar(
+                select(ChannelUserLink).where(
+                    ChannelUserLink.provider == "telegram",
+                    ChannelUserLink.provider_user_id == "456",
+                    ChannelUserLink.provider_chat_id == "789",
+                )
+            )
+            user_id = link.user_id
+        with self.session_factory() as session:
+            with session.begin():
+                workout = WorkoutSession(
+                    user_id=user_id,
+                    started_at=datetime.now(UTC),
+                )
+                session.add(workout)
+                session.flush()
+                session.add_all(
+                    [
+                        WorkoutSet(
+                            session_id=workout.id,
+                            exercise="Bench press",
+                            set_number=1,
+                            reps=8,
+                            weight=40,
+                            weight_unit="kg",
+                        ),
+                        WorkoutSet(
+                            session_id=workout.id,
+                            exercise="Bench press",
+                            set_number=2,
+                            reps=8,
+                            weight=40,
+                            weight_unit="kg",
+                        ),
+                    ]
+                )
+                session.flush()
+                workout_id = workout.id
+        with self.session_factory() as session:
+            workout = session.get(WorkoutSession, workout_id)
+        return user_id, workout
 
     def test_processing_inbound_message_persists_and_delivers_outbox_reply(self) -> None:
         job_id = self._create_inbound_job(
@@ -220,6 +279,13 @@ class OutboxDeliveryTests(unittest.TestCase):
         self.assertIn("6 reps @ bodyweight / unspecified", reply)
         self.assertIn("Exercise 4", reply)
         self.assertNotIn("Exercise 5", reply)
+        history_message = next(
+            message
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "42"
+        )
+        self.assertIn("workout:edit:", str(history_message.payload["reply_markup"]))
+        self.assertIn("workout:delete:", str(history_message.payload["reply_markup"]))
 
         group_job = self._create_inbound_job(
             {
@@ -241,6 +307,398 @@ class OutboxDeliveryTests(unittest.TestCase):
         )
         self.assertIn("view recent workouts in a private chat", group_reply)
         self.assertNotIn("Exercise 0", group_reply)
+
+    def test_saved_workout_edit_is_previewed_and_updates_only_after_confirmation(self) -> None:
+        user_id, workout = self._create_saved_workout()
+        session_id = workout.id
+        history_job = self._create_inbound_job(
+            {
+                "update_id": 701,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/workouts",
+                },
+            },
+            "701",
+        )
+        with patch("app.worker.send_message", return_value="51"):
+            process_inbound_event(history_job)
+
+        edit_job = self._create_inbound_job(
+            {
+                "update_id": 702,
+                "callback_query": {
+                    "id": "edit-request",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 51,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:edit:{session_id}",
+                },
+            },
+            "702",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="52"),
+        ):
+            process_inbound_event(edit_job)
+        answer_callback.assert_called_once_with(
+            "edit-request", "Edit started. Send a correction or cancel from the message."
+        )
+
+        with self.session_factory() as session:
+            draft = session.scalar(select(WorkoutDraft))
+            draft_id = draft.id
+            self.assertEqual(draft.user_id, user_id)
+            self.assertEqual(draft.target_session_id, session_id)
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                1,
+            )
+            original_sets = list(
+                session.scalars(
+                    select(WorkoutSet).where(WorkoutSet.session_id == session_id)
+                )
+            )
+            self.assertEqual({workout_set.weight for workout_set in original_sets}, {40})
+
+        correction_job = self._create_inbound_job(
+            {
+                "update_id": 703,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "Bench press should be 42.5 kg",
+                },
+            },
+            "703",
+        )
+        corrected = WorkoutExtraction.model_validate(
+            {
+                "status": "workout",
+                "exercises": [
+                    {
+                        "name": "Bench press",
+                        "sets": [
+                            {"reps": 8, "weight": 42.5, "weight_unit": "kg"},
+                            {"reps": 8, "weight": 42.5, "weight_unit": "kg"},
+                        ],
+                    }
+                ],
+            }
+        )
+        with (
+            patch("app.worker.correct_workout", return_value=corrected),
+            patch("app.worker.send_message", return_value="53"),
+        ):
+            process_inbound_event(correction_job)
+
+        with self.session_factory() as session:
+            draft = session.scalar(select(WorkoutDraft))
+            updated_draft_id = draft.id
+            self.assertNotEqual(updated_draft_id, draft_id)
+            self.assertEqual(draft.target_session_id, session_id)
+            self.assertEqual(
+                {
+                    workout_set.weight
+                    for workout_set in session.scalars(
+                        select(WorkoutSet).where(WorkoutSet.session_id == session_id)
+                    )
+                },
+                {40},
+            )
+
+        confirm_job = self._create_inbound_job(
+            {
+                "update_id": 704,
+                "callback_query": {
+                    "id": "confirm-edit",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 53,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:confirm:{updated_draft_id}",
+                },
+            },
+            "704",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(confirm_job)
+
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(WorkoutDraft)))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSession)),
+                1,
+            )
+            updated_sets = list(
+                session.scalars(
+                    select(WorkoutSet).where(WorkoutSet.session_id == session_id)
+                )
+            )
+            self.assertEqual(len(updated_sets), 2)
+            self.assertEqual({workout_set.weight for workout_set in updated_sets}, {42.5})
+        answer_callback.assert_called_once_with("confirm-edit", "Workout updated.")
+
+        edit_again_job = self._create_inbound_job(
+            {
+                "update_id": 706,
+                "callback_query": {
+                    "id": "edit-again",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 51,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:edit:{session_id}",
+                },
+            },
+            "706",
+        )
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="54"),
+        ):
+            process_inbound_event(edit_again_job)
+        with self.session_factory() as session:
+            pending_edit = session.scalar(select(WorkoutDraft))
+            pending_edit_id = pending_edit.id
+
+        cancel_edit_job = self._create_inbound_job(
+            {
+                "update_id": 707,
+                "callback_query": {
+                    "id": "cancel-edit",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 54,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:cancel:{pending_edit_id}",
+                },
+            },
+            "707",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as cancel_answer,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(cancel_edit_job)
+        cancel_answer.assert_called_once_with(
+            "cancel-edit", "Edit canceled. The saved workout is unchanged."
+        )
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(WorkoutDraft)))
+            self.assertEqual(
+                {
+                    workout_set.weight
+                    for workout_set in session.scalars(
+                        select(WorkoutSet).where(WorkoutSet.session_id == session_id)
+                    )
+                },
+                {42.5},
+            )
+
+    def test_saved_workout_delete_requires_confirmation_and_cancel_preserves_it(self) -> None:
+        _, workout = self._create_saved_workout()
+        session_id = workout.id
+        history_job = self._create_inbound_job(
+            {
+                "update_id": 701,
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/workouts",
+                },
+            },
+            "701",
+        )
+        with patch("app.worker.send_message", return_value="51"):
+            process_inbound_event(history_job)
+
+        delete_request_job = self._create_inbound_job(
+            {
+                "update_id": 702,
+                "callback_query": {
+                    "id": "delete-request",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 51,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:delete:{session_id}",
+                },
+            },
+            "702",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="52"),
+        ):
+            process_inbound_event(delete_request_job)
+        answer_callback.assert_called_once_with(
+            "delete-request", "Please confirm deletion in the chat."
+        )
+        delete_prompt = next(
+            message
+            for message in reversed(self._outbox_messages())
+            if message.provider_message_id == "52"
+        )
+        delete_markup = str(delete_prompt.payload["reply_markup"])
+        self.assertIn("workout:delete_confirm:", delete_markup)
+        self.assertIn("workout:delete_cancel:", delete_markup)
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(WorkoutSession, session_id))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSet)),
+                2,
+            )
+
+        cancel_job = self._create_inbound_job(
+            {
+                "update_id": 703,
+                "callback_query": {
+                    "id": "delete-cancel",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 52,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:delete_cancel:{session_id}",
+                },
+            },
+            "703",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(cancel_job)
+        answer_callback.assert_called_once_with(
+            "delete-cancel", "Deletion canceled. The workout is unchanged."
+        )
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(WorkoutSession, session_id))
+
+        confirmed_request_job = self._create_inbound_job(
+            {
+                "update_id": 704,
+                "callback_query": {
+                    "id": "delete-request-again",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 51,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:delete:{session_id}",
+                },
+            },
+            "704",
+        )
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="53"),
+        ):
+            process_inbound_event(confirmed_request_job)
+
+        delete_confirm_job = self._create_inbound_job(
+            {
+                "update_id": 705,
+                "callback_query": {
+                    "id": "delete-confirm",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 53,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:delete_confirm:{session_id}",
+                },
+            },
+            "705",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(delete_confirm_job)
+        answer_callback.assert_called_once_with("delete-confirm", "Workout deleted.")
+        with self.session_factory() as session:
+            self.assertIsNone(session.get(WorkoutSession, session_id))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSet)),
+                0,
+            )
+
+    def test_other_user_cannot_delete_a_saved_workout(self) -> None:
+        _, workout = self._create_saved_workout()
+        session_id = workout.id
+        forged_callback_job = self._create_inbound_job(
+            {
+                "update_id": 701,
+                "callback_query": {
+                    "id": "forged-delete",
+                    "from": {"id": 999},
+                    "message": {
+                        "message_id": 52,
+                        "chat": {"id": 789, "type": "private"},
+                    },
+                    "data": f"workout:delete_confirm:{session_id}",
+                },
+            },
+            "701",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(forged_callback_job)
+        answer_callback.assert_called_once_with(
+            "forged-delete", "That workout is no longer available."
+        )
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(WorkoutSession, session_id))
+            self.assertEqual(
+                session.scalar(select(func.count()).select_from(WorkoutSet)),
+                2,
+            )
+
+        group_callback_job = self._create_inbound_job(
+            {
+                "update_id": 702,
+                "callback_query": {
+                    "id": "group-delete",
+                    "from": {"id": 456},
+                    "message": {
+                        "message_id": 52,
+                        "chat": {"id": -100, "type": "group"},
+                    },
+                    "data": f"workout:delete_confirm:{session_id}",
+                },
+            },
+            "702",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as group_answer,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(group_callback_job)
+        group_answer.assert_called_once_with(
+            "group-delete",
+            "For privacy, workout actions are only available in your private chat with RNR.",
+        )
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(WorkoutSession, session_id))
 
     def test_summary_command_reports_weekly_workouts_sets_and_text_chart(self) -> None:
         start_job = self._create_inbound_job(
