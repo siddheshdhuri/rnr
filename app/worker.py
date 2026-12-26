@@ -18,7 +18,12 @@ from app.adapters.telegram import (
     send_message,
 )
 from app.core.config import get_settings
-from app.core.workout import ExerciseDraft, WorkoutExtraction, format_workout_preview
+from app.core.workout import (
+    ExerciseDraft,
+    WorkoutExtraction,
+    classify_exercise,
+    format_workout_preview,
+)
 from app.db.models import (
     AgentJob,
     ChannelUserLink,
@@ -440,28 +445,46 @@ def _workout_summary_reply(session: Session, user_id: UUID) -> str:
     )
 
     sessions_by_day: dict[date, int] = defaultdict(int)
-    sets_by_session: dict[UUID, int] = defaultdict(int)
+    sets_by_session: dict[UUID, list[WorkoutSet]] = defaultdict(list)
     workout_ids = [workout.id for workout in workouts]
     if workout_ids:
-        for workout_id in session.scalars(
-            select(WorkoutSet.session_id).where(WorkoutSet.session_id.in_(workout_ids))
+        for workout_set in session.scalars(
+            select(WorkoutSet)
+            .where(WorkoutSet.session_id.in_(workout_ids))
+            .order_by(WorkoutSet.session_id, WorkoutSet.exercise, WorkoutSet.set_number)
         ):
-            sets_by_session[workout_id] += 1
+            sets_by_session[workout_set.session_id].append(workout_set)
 
     current_workouts = 0
     previous_workouts = 0
     current_sets = 0
     previous_sets = 0
+    exercise_sets: dict[str, list[WorkoutSet]] = defaultdict(list)
+    exercise_names: dict[str, str] = {}
+    exercise_splits: dict[str, str] = {}
+    split_totals: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for workout in workouts:
         logged_at = workout.started_at or workout.created_at
         if logged_at.tzinfo is None:
             logged_at = logged_at.replace(tzinfo=UTC)
         logged_day = logged_at.date()
         sessions_by_day[logged_day] += 1
-        set_count = sets_by_session[workout.id]
+        workout_sets = sets_by_session[workout.id]
+        set_count = len(workout_sets)
         if logged_day >= current_start.date():
             current_workouts += 1
             current_sets += set_count
+            for workout_set in workout_sets:
+                exercise_key = workout_set.exercise.casefold().strip()
+                exercise_names.setdefault(exercise_key, workout_set.exercise.strip())
+                split = classify_exercise(workout_set.exercise)
+                exercise_splits[exercise_key] = split
+                exercise_sets[exercise_key].append(workout_set)
+                split_totals[split][0] += 1
+                if workout_set.reps is None:
+                    split_totals[split][2] += 1
+                else:
+                    split_totals[split][1] += workout_set.reps
         else:
             previous_workouts += 1
             previous_sets += set_count
@@ -479,10 +502,78 @@ def _workout_summary_reply(session: Session, user_id: UUID) -> str:
         bar = "█" * min(count, 12)
         lines.append(f"{day:%a %b %d} | {bar or '-'} {count}")
 
-    reply = "\n".join(lines)
-    if len(reply) > SUMMARY_MESSAGE_LIMIT:
-        raise ValueError("Workout summary exceeded Telegram message limit")
-    return reply
+    lines.extend(["", "Split totals:"])
+    for split in ("Upper body", "Lower body", "Unclassified"):
+        set_count, rep_count, missing_rep_count = split_totals[split]
+        lines.append(
+            f"{split}: {_format_set_and_rep_count(set_count, rep_count, missing_rep_count)}"
+        )
+
+    exercise_lines = [
+        _format_exercise_summary(
+            exercise_names[key],
+            exercise_sets[key],
+            exercise_splits[key],
+        )
+        for key in sorted(exercise_sets)
+    ]
+    lines.extend(["", "Exercise breakdown:"])
+    omitted_exercises = 0
+    for exercise_line in exercise_lines:
+        if len("\n".join([*lines, exercise_line])) + 90 > SUMMARY_MESSAGE_LIMIT:
+            omitted_exercises += 1
+        else:
+            lines.append(exercise_line)
+    if not exercise_lines:
+        lines.append("No exercises recorded during this period.")
+    if omitted_exercises:
+        lines.append(
+            f"{omitted_exercises} exercise(s) omitted to fit this Telegram message."
+        )
+    return "\n".join(lines)
+
+
+def _format_set_and_rep_count(
+    set_count: int, rep_count: int, missing_rep_count: int
+) -> str:
+    set_label = "set" if set_count == 1 else "sets"
+    rep_label = "rep" if rep_count == 1 else "reps"
+    result = f"{set_count} {set_label}, {rep_count} {rep_label}"
+    if missing_rep_count:
+        result += f" ({missing_rep_count} sets without reps recorded)"
+    return result
+
+
+def _format_exercise_summary(
+    name: str,
+    workout_sets: list[WorkoutSet],
+    split: str,
+) -> str:
+    rep_count = sum(workout_set.reps or 0 for workout_set in workout_sets)
+    missing_rep_count = sum(workout_set.reps is None for workout_set in workout_sets)
+    summary = _format_set_and_rep_count(
+        len(workout_sets), rep_count, missing_rep_count
+    )
+
+    weights_by_unit: dict[str, list[float]] = defaultdict(list)
+    unweighted_sets = 0
+    for workout_set in workout_sets:
+        if workout_set.weight is None:
+            unweighted_sets += 1
+        else:
+            weights_by_unit[workout_set.weight_unit or "unit not recorded"].append(
+                workout_set.weight
+            )
+    weight_details = []
+    for unit, values in sorted(weights_by_unit.items()):
+        lowest, highest = min(values), max(values)
+        weight_range = f"{lowest:g}" if lowest == highest else f"{lowest:g}-{highest:g}"
+        weight_details.append(f"{weight_range} {unit}")
+    if unweighted_sets:
+        weight_details.append(f"no weight recorded for {unweighted_sets} sets")
+    if weight_details:
+        summary += "; " + ", ".join(weight_details)
+    return f"{split}: {name} - {summary}"
 
 
 def _period_change(current: int, previous: int) -> str:

@@ -1,3 +1,4 @@
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -70,6 +71,67 @@ class WorkoutExtraction(BaseModel):
         if sum(len(exercise.sets) for exercise in self.exercises) > 30:
             raise ValueError("workout contains too many sets")
         return self
+
+
+def classify_exercise(name: str) -> Literal["Upper body", "Lower body", "Unclassified"]:
+    normalized = " ".join(re.findall(r"[a-z0-9]+", name.casefold()))
+    tokens = set(normalized.split())
+    compact = normalized.replace(" ", "")
+
+    lower_body_terms = {
+        "calf",
+        "calves",
+        "deadlift",
+        "glute",
+        "hamstring",
+        "hip",
+        "leg",
+        "lunge",
+        "quad",
+        "quads",
+        "rdl",
+        "romanian",
+        "squat",
+        "stepup",
+    }
+    if tokens & lower_body_terms or "bulgarian" in tokens or "stepup" in compact:
+        return "Lower body"
+
+    upper_body_terms = {
+        "arm",
+        "arms",
+        "back",
+        "bench",
+        "bicep",
+        "biceps",
+        "chinup",
+        "chest",
+        "curl",
+        "delt",
+        "deltoid",
+        "dip",
+        "fly",
+        "flye",
+        "lat",
+        "military",
+        "overhead",
+        "pec",
+        "press",
+        "pullup",
+        "pulldown",
+        "push",
+        "pushup",
+        "rear",
+        "row",
+        "shoulder",
+        "tricep",
+        "triceps",
+    }
+    if tokens & upper_body_terms or any(
+        term in compact for term in ("pullup", "chinup", "pulldown", "pushup")
+    ):
+        return "Upper body"
+    return "Unclassified"
 
 
 def format_workout_preview(

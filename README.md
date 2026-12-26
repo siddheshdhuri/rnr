@@ -14,7 +14,9 @@ saved only after the user confirms the preview. The private-chat `/workouts`
 command shows recent confirmed sessions and their set details. The private-chat
 `/summary` command reports workouts and sets for the last seven UTC calendar days,
 compares them with the preceding seven days, and includes a text chart of workouts
-per day. Nutrition, fasting, and vision processing remain subsequent MVP work.
+per day, exercise-level set/rep/weight ranges, and conservative upper/lower body
+set totals. Unrecognized exercise names are listed as unclassified. Nutrition,
+fasting, and vision processing remain subsequent MVP work.
 
 ### Local configuration
 

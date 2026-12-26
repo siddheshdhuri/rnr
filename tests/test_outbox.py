@@ -727,7 +727,7 @@ class OutboxDeliveryTests(unittest.TestCase):
         session_data = ((0, 2), (0, 1), (3, 1), (8, 2), (12, 1))
         with self.session_factory() as session:
             with session.begin():
-                for days_ago, set_count in session_data:
+                for session_index, (days_ago, set_count) in enumerate(session_data):
                     logged_at = now - timedelta(days=days_ago)
                     workout = WorkoutSession(
                         user_id=user_id,
@@ -746,6 +746,35 @@ class OutboxDeliveryTests(unittest.TestCase):
                                 weight=40,
                                 weight_unit="kg",
                             )
+                        )
+                    if session_index == 0:
+                        session.add_all(
+                            [
+                                WorkoutSet(
+                                    session_id=workout.id,
+                                    exercise="Goblet squat",
+                                    set_number=1,
+                                    reps=10,
+                                    weight=20,
+                                    weight_unit="kg",
+                                ),
+                                WorkoutSet(
+                                    session_id=workout.id,
+                                    exercise="Goblet squat",
+                                    set_number=2,
+                                    reps=10,
+                                    weight=20,
+                                    weight_unit="kg",
+                                ),
+                                WorkoutSet(
+                                    session_id=workout.id,
+                                    exercise="Farmer carry",
+                                    set_number=1,
+                                    reps=30,
+                                    weight=20,
+                                    weight_unit="lb",
+                                ),
+                            ]
                         )
 
         summary_job = self._create_inbound_job(
@@ -771,9 +800,15 @@ class OutboxDeliveryTests(unittest.TestCase):
         )
         self.assertIn("Workout summary (last 7 days, UTC)", summary)
         self.assertIn("Workouts: 3 (+1 vs prior 7 days)", summary)
-        self.assertIn("Sets: 4 (+1 vs prior 7 days)", summary)
+        self.assertIn("Sets: 7 (+4 vs prior 7 days)", summary)
         self.assertIn(f"{now:%a %b %d} | ██ 2", summary)
         self.assertIn(f"{(now.date() - timedelta(days=3)):%a %b %d} | █ 1", summary)
+        self.assertIn("Upper body: 4 sets, 32 reps", summary)
+        self.assertIn("Lower body: 2 sets, 20 reps", summary)
+        self.assertIn("Unclassified: 1 set, 30 reps", summary)
+        self.assertIn("Upper body: Bench press - 4 sets, 32 reps; 40 kg", summary)
+        self.assertIn("Lower body: Goblet squat - 2 sets, 20 reps; 20 kg", summary)
+        self.assertIn("Unclassified: Farmer carry - 1 set, 30 reps; 20 lb", summary)
         extract.assert_not_called()
 
     def test_empty_summary_reports_zeros_and_group_chat_is_private(self) -> None:

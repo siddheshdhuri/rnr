@@ -7,10 +7,22 @@ import httpx
 from pydantic import SecretStr, ValidationError
 
 from app.adapters.llm import WorkoutExtractionError, correct_workout, extract_workout
-from app.core.workout import WorkoutExtraction, format_workout_preview
+from app.core.workout import (
+    WorkoutExtraction,
+    classify_exercise,
+    format_workout_preview,
+)
 
 
 class WorkoutExtractionTests(unittest.TestCase):
+    def test_classifies_common_exercises_conservatively(self) -> None:
+        self.assertEqual(classify_exercise("Dumbbell bench press"), "Upper body")
+        self.assertEqual(classify_exercise("Cable row"), "Upper body")
+        self.assertEqual(classify_exercise("Leg press"), "Lower body")
+        self.assertEqual(classify_exercise("Bulgarian split squat"), "Lower body")
+        self.assertEqual(classify_exercise("Plank"), "Unclassified")
+        self.assertEqual(classify_exercise("Kettlebell swing"), "Unclassified")
+
     def test_validates_and_formats_strength_workout(self) -> None:
         extraction = WorkoutExtraction.model_validate(
             {
