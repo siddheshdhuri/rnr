@@ -77,13 +77,13 @@ def _telegram_message_reply(text: str | None) -> str:
             "You can send a correction while a preview is pending. "
             "Use /workouts to view, edit, or delete recent sessions, or /summary "
             "for your weekly activity. "
-            "Use /meal followed by a food description to estimate and log nutrition."
+            "Use /meal to log food and /nutrition to see today's estimated intake."
         )
     return (
         "Send a completed strength workout in your own words. I will show a "
         "preview with Confirm and Cancel buttons; nothing is saved before you confirm. "
         "If the preview has a mistake, send a correction and I will show an updated preview. "
-        "Use /meal followed by a food description to estimate and log nutrition. "
+        "Use /meal to log food and /nutrition to see today's estimated intake. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity."
     )
@@ -312,6 +312,22 @@ def process_inbound_event(job_id: str) -> None:
                                     user_id,
                                     chat_id,
                                     _workout_summary_reply(session, user_id),
+                                )
+                            elif command == "/nutrition" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, view nutrition totals in a private chat with RNR.",
+                                )
+                            elif command == "/nutrition":
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    _nutrition_summary_reply(session, user_id),
                                 )
                             elif command == "/meal" and not _message_is_private(
                                 event.payload
@@ -629,6 +645,95 @@ def _workout_summary_reply(session: Session, user_id: UUID) -> str:
     return "\n".join(lines)
 
 
+def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
+    today = datetime.now(UTC).date()
+    day_start = datetime(today.year, today.month, today.day, tzinfo=UTC)
+    day_end = day_start + timedelta(days=1)
+    meals = list(
+        session.scalars(
+            select(NutritionLog)
+            .where(
+                NutritionLog.user_id == user_id,
+                NutritionLog.consumed_at >= day_start,
+                NutritionLog.consumed_at < day_end,
+            )
+            .order_by(NutritionLog.consumed_at, NutritionLog.created_at)
+        )
+    )
+    if not meals:
+        return (
+            "No meals recorded today (UTC). Send /meal followed by the food and "
+            "amount to log one."
+        )
+
+    totals = {
+        "calories": _nutrition_total(
+            [meal.calories for meal in meals], "kcal"
+        ),
+        "protein": _nutrition_total(
+            [meal.protein_grams for meal in meals], "g"
+        ),
+        "carbohydrates": _nutrition_total(
+            [meal.carbohydrates_grams for meal in meals], "g"
+        ),
+        "fat": _nutrition_total([meal.fat_grams for meal in meals], "g"),
+        "fiber": _nutrition_total([meal.fiber_grams for meal in meals], "g"),
+    }
+    lines = [
+        "Today's nutrition (UTC; estimated)",
+        f"Meals: {len(meals)}",
+        "Totals: "
+        f"calories {totals['calories']}, "
+        f"protein {totals['protein']}, "
+        f"carbohydrates {totals['carbohydrates']}, "
+        f"fat {totals['fat']}, "
+        f"fiber {totals['fiber']}",
+        "",
+        "Meals:",
+    ]
+    shown = 0
+    for meal in meals:
+        logged_at = meal.consumed_at
+        if logged_at is not None and logged_at.tzinfo is None:
+            logged_at = logged_at.replace(tzinfo=UTC)
+        elif logged_at is not None:
+            logged_at = logged_at.astimezone(UTC)
+        time_text = logged_at.strftime("%H:%M") if logged_at is not None else "time unknown"
+        description = meal.description or "Meal details unavailable"
+        line = (
+            f"{time_text} - {description}: "
+            f"{_nutrition_amount(meal.calories, 'kcal')}, "
+            f"P {_nutrition_amount(meal.protein_grams, 'g')}, "
+            f"C {_nutrition_amount(meal.carbohydrates_grams, 'g')}, "
+            f"F {_nutrition_amount(meal.fat_grams, 'g')}, "
+            f"fiber {_nutrition_amount(meal.fiber_grams, 'g')}"
+        )
+        candidate = "\n".join([*lines, line])
+        if len(candidate) + 100 > SUMMARY_MESSAGE_LIMIT:
+            break
+        lines.append(line)
+        shown += 1
+    if shown < len(meals):
+        lines.append(f"{len(meals) - shown} meal(s) omitted to fit this message.")
+    return "\n".join(lines)
+
+
+def _nutrition_amount(value: float | int | None, unit: str) -> str:
+    return f"~{value:g} {unit}" if value is not None else "not recorded"
+
+
+def _nutrition_total(values: list[float | int | None], unit: str) -> str:
+    recorded = [value for value in values if value is not None]
+    missing = len(values) - len(recorded)
+    if not recorded:
+        return "not recorded"
+    total = sum(recorded)
+    formatted_total = f"~{total:g} {unit}"
+    if missing:
+        return f"{formatted_total} ({missing} unrecorded)"
+    return formatted_total
+
+
 def _format_set_and_rep_count(
     set_count: int, rep_count: int, missing_rep_count: int
 ) -> str:
@@ -753,6 +858,7 @@ def _nutrition_extraction(draft: NutritionDraft) -> NutritionExtraction:
             "protein_grams": draft.protein_grams,
             "carbohydrates_grams": draft.carbohydrates_grams,
             "fat_grams": draft.fat_grams,
+            "fiber_grams": draft.fiber_grams,
         }
     )
 
@@ -833,6 +939,7 @@ def _handle_nutrition_message(
     assert extraction.protein_grams is not None
     assert extraction.carbohydrates_grams is not None
     assert extraction.fat_grams is not None
+    assert extraction.fiber_grams is not None
     draft = NutritionDraft(
         user_id=user_id,
         description=extraction.description,
@@ -840,6 +947,7 @@ def _handle_nutrition_message(
         protein_grams=extraction.protein_grams,
         carbohydrates_grams=extraction.carbohydrates_grams,
         fat_grams=extraction.fat_grams,
+        fiber_grams=extraction.fiber_grams,
         expires_at=datetime.now(UTC) + WORKOUT_DRAFT_TTL,
     )
     session.add(draft)
@@ -885,6 +993,7 @@ def _handle_nutrition_correction(
         assert extraction.protein_grams is not None
         assert extraction.carbohydrates_grams is not None
         assert extraction.fat_grams is not None
+        assert extraction.fiber_grams is not None
         updated_draft = NutritionDraft(
             id=uuid4(),
             user_id=user_id,
@@ -893,6 +1002,7 @@ def _handle_nutrition_correction(
             protein_grams=extraction.protein_grams,
             carbohydrates_grams=extraction.carbohydrates_grams,
             fat_grams=extraction.fat_grams,
+            fiber_grams=extraction.fiber_grams,
             created_at=draft.created_at,
             expires_at=draft.expires_at,
         )
@@ -969,6 +1079,7 @@ def _handle_nutrition_callback(
                     protein_grams=draft.protein_grams,
                     carbohydrates_grams=draft.carbohydrates_grams,
                     fat_grams=draft.fat_grams,
+                    fiber_grams=draft.fiber_grams,
                 )
             )
             session.delete(draft)

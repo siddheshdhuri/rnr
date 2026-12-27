@@ -84,6 +84,7 @@ class NutritionDraft(Base):
     protein_grams: Mapped[float]
     carbohydrates_grams: Mapped[float]
     fat_grams: Mapped[float]
+    fiber_grams: Mapped[float | None]
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -110,6 +111,7 @@ class NutritionLog(Base):
     protein_grams: Mapped[float | None]
     carbohydrates_grams: Mapped[float | None]
     fat_grams: Mapped[float | None]
+    fiber_grams: Mapped[float | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

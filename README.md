@@ -20,7 +20,8 @@ set totals. Unrecognized exercise names are listed as unclassified.
 adapter, then presents a Confirm/Cancel preview before saving. Ambiguous portions
 ask for clarification; users can correct a pending preview with another `/meal`
 command. Nutrition drafts are separate from workout drafts and expire after 30
-minutes.
+minutes. Fiber is included in estimates. The private-chat `/nutrition` command
+shows today's meal list and estimated calorie, macro, and fiber totals in UTC.
 
 ### Local configuration
 
@@ -83,8 +84,9 @@ Outbox delivery retries with increasing delays and marks messages failed after
 eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
 message but the response is lost, a retry can send a duplicate.
 
-Workout confirmation/edit drafts and nutrition confirmation drafts require
-Alembic revisions `0003_workout_edit_drafts` and `0004_nutrition_drafts`. Run
+Workout confirmation/edit drafts, nutrition confirmation drafts, and fiber
+tracking require Alembic revisions `0003_workout_edit_drafts`,
+`0004_nutrition_drafts`, and `0005_nutrition_fiber`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 

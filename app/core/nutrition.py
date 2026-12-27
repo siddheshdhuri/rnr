@@ -18,6 +18,9 @@ class NutritionExtraction(BaseModel):
     fat_grams: float | None = Field(
         default=None, strict=True, ge=0, le=2000, allow_inf_nan=False
     )
+    fiber_grams: float | None = Field(
+        default=None, strict=True, ge=0, le=2000, allow_inf_nan=False
+    )
 
     @model_validator(mode="after")
     def validate_estimates(self) -> "NutritionExtraction":
@@ -33,7 +36,9 @@ class NutritionExtraction(BaseModel):
             self.description = self.description.strip()
             if not self.description:
                 raise ValueError("A meal description cannot be blank")
-        elif self.description is not None or any(value is not None for value in values):
+        elif self.description is not None or any(
+            value is not None for value in (*values, self.fiber_grams)
+        ):
             raise ValueError("Non-meal responses cannot include estimates")
         return self
 
@@ -45,6 +50,11 @@ def nutrition_preview(extraction: NutritionExtraction, *, updated: bool = False)
     assert extraction.protein_grams is not None
     assert extraction.carbohydrates_grams is not None
     assert extraction.fat_grams is not None
+    fiber = (
+        f"~{extraction.fiber_grams:g} g"
+        if extraction.fiber_grams is not None
+        else "not recorded"
+    )
     heading = "Updated meal estimate" if updated else "Meal estimate"
     return (
         f"{heading} (approximate):\n"
@@ -53,6 +63,7 @@ def nutrition_preview(extraction: NutritionExtraction, *, updated: bool = False)
         f"Protein: ~{extraction.protein_grams:g} g\n"
         f"Carbohydrates: ~{extraction.carbohydrates_grams:g} g\n"
         f"Fat: ~{extraction.fat_grams:g} g\n\n"
+        f"Fiber: {fiber}\n\n"
         "These are estimates, not exact measurements. "
         "Nothing is saved until you confirm. "
         "Send /meal followed by a correction to update this preview."

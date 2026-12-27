@@ -40,6 +40,7 @@ def _meal(
             "protein_grams": protein_grams,
             "carbohydrates_grams": 30,
             "fat_grams": 15,
+            "fiber_grams": 5,
         }
     )
 
@@ -50,6 +51,7 @@ class NutritionExtractionTests(unittest.TestCase):
 
         preview = nutrition_preview(extraction)
         self.assertIn("Calories: ~350 kcal", preview)
+        self.assertIn("Fiber: ~5 g", preview)
         self.assertIn("These are estimates", preview)
         with self.assertRaises(ValidationError):
             NutritionExtraction.model_validate(
@@ -110,6 +112,39 @@ class NutritionExtractionTests(unittest.TestCase):
         ):
             with self.assertRaises(NutritionExtractionError):
                 extract_nutrition("one meal")
+
+    def test_rejects_meal_response_without_fiber(self) -> None:
+        response = httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "status": "meal",
+                                    "description": "oatmeal",
+                                    "calories": 150,
+                                    "protein_grams": 5,
+                                    "carbohydrates_grams": 27,
+                                    "fat_grams": 3,
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+        settings = SimpleNamespace(
+            llm_api_key=SecretStr("test-agent-access-key"),
+            llm_agent_endpoint="https://agent.example",
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=response),
+        ):
+            with self.assertRaises(NutritionExtractionError):
+                extract_nutrition("a bowl of oatmeal")
 
 
 class NutritionWorkerTests(unittest.TestCase):
@@ -234,6 +269,7 @@ class NutritionWorkerTests(unittest.TestCase):
             assert log is not None
             self.assertEqual(log.description, meal.description)
             self.assertEqual(log.calories, 350)
+            self.assertEqual(log.fiber_grams, 5)
             self.assertEqual(log.consumed_at, draft.created_at)
 
     def test_ambiguous_meal_saves_nothing(self) -> None:
@@ -354,6 +390,83 @@ class NutritionWorkerTests(unittest.TestCase):
         with self.session_factory() as session:
             self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
             self.assertIsNone(session.get(NutritionDraft, draft_id))
+
+    def test_nutrition_command_shows_today_meals_and_totals(self) -> None:
+        user_id = self._user_id()
+        now = datetime.now(UTC)
+        with self.session_factory() as session, session.begin():
+            session.add_all(
+                [
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=now - timedelta(hours=2),
+                        description="oatmeal and berries",
+                        calories=300,
+                        protein_grams=15,
+                        carbohydrates_grams=45,
+                        fat_grams=8,
+                        fiber_grams=5,
+                    ),
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=now - timedelta(hours=1),
+                        description="yogurt",
+                        calories=200,
+                        protein_grams=20,
+                        carbohydrates_grams=15,
+                        fat_grams=5,
+                    ),
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=now - timedelta(days=1),
+                        description="yesterday's dinner",
+                        calories=700,
+                        fiber_grams=9,
+                    ),
+                ]
+            )
+
+        self._send(
+            {
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": 789, "type": "private"},
+                    "text": "/nutrition",
+                }
+            },
+            "111",
+        )
+        with self.session_factory() as session:
+            messages = list(session.scalars(select(OutboxMessage)).all())
+            summary = next(
+                message.payload["text"]
+                for message in reversed(messages)
+                if "Today's nutrition" in message.payload["text"]
+            )
+        self.assertIn("calories ~500 kcal", summary)
+        self.assertIn("protein ~35 g", summary)
+        self.assertIn("fiber ~5 g (1 unrecorded)", summary)
+        self.assertIn("oatmeal and berries", summary)
+        self.assertIn("fiber not recorded", summary)
+        self.assertNotIn("yesterday's dinner", summary)
+
+    def test_nutrition_command_is_private(self) -> None:
+        self._send(
+            {
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": -100, "type": "group"},
+                    "text": "/nutrition",
+                }
+            },
+            "112",
+        )
+        with self.session_factory() as session:
+            messages = list(session.scalars(select(OutboxMessage)).all())
+        self.assertIn(
+            "For privacy, view nutrition totals in a private chat with RNR.",
+            messages[-1].payload["text"],
+        )
 
 
 if __name__ == "__main__":
