@@ -6,9 +6,15 @@ from unittest.mock import patch
 import httpx
 from pydantic import SecretStr, ValidationError
 
-from app.adapters.llm import WorkoutExtractionError, correct_workout, extract_workout
+from app.adapters.llm import (
+    WorkoutExtractionError,
+    correct_workout,
+    extract_workout,
+    extract_workout_sets,
+)
 from app.core.workout import (
     WorkoutExtraction,
+    WorkoutSetBatch,
     classify_exercise,
     format_workout_preview,
 )
@@ -153,6 +159,39 @@ class WorkoutExtractionTests(unittest.TestCase):
             correction_request["current_workout"][0]["sets"][0]["weight"],
             40,
         )
+
+    def test_extracts_only_new_sets_with_current_exercise_context(self) -> None:
+        output = {
+            "status": "sets",
+            "entries": [
+                {
+                    "exercise": "Deadlift",
+                    "set": {"reps": 6, "weight": 100, "weight_unit": "kg"},
+                }
+            ],
+        }
+        response = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(output)}}]},
+        )
+        settings = SimpleNamespace(
+            llm_api_key=SecretStr("test-agent-access-key"),
+            llm_agent_endpoint="https://agent.example",
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=response) as post,
+        ):
+            batch = extract_workout_sets(
+                "6 reps 100 kg", ["Deadlift"], "Deadlift"
+            )
+
+        self.assertIsInstance(batch, WorkoutSetBatch)
+        self.assertEqual(batch.entries[0].exercise, "Deadlift")
+        self.assertEqual(batch.entries[0].set.reps, 6)
+        data = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"])
+        self.assertEqual(data["current_exercise"], "Deadlift")
+        self.assertEqual(data["existing_exercises"], ["Deadlift"])
 
     def test_invalid_agent_response_fails_without_echoing_workout_text(self) -> None:
         response = httpx.Response(

@@ -17,6 +17,7 @@ from app.adapters.llm import (
     correct_workout,
     extract_nutrition,
     extract_workout,
+    extract_workout_sets,
 )
 from app.adapters.telegram import (
     TelegramDeliveryError,
@@ -29,10 +30,12 @@ from app.core.nutrition import NutritionExtraction, nutrition_preview
 from app.core.workout import (
     ExerciseDraft,
     WorkoutExtraction,
+    WorkoutSetBatch,
     classify_exercise,
     format_workout_preview,
 )
 from app.db.models import (
+    ActiveWorkoutSession,
     AgentJob,
     ChannelUserLink,
     InboundEvent,
@@ -53,6 +56,7 @@ OUTBOX_MAX_ATTEMPTS = 8
 OUTBOX_RETRY_DELAYS = (30, 120, 600, 1800, 7200, 21600, 43200)
 OUTBOX_SENDING_TIMEOUT = timedelta(minutes=5)
 WORKOUT_DRAFT_TTL = timedelta(minutes=30)
+ACTIVE_WORKOUT_TTL = timedelta(hours=8)
 RECENT_WORKOUT_LIMIT = 5
 WORKOUT_HISTORY_MESSAGE_LIMIT = 3500
 SUMMARY_MESSAGE_LIMIT = 3500
@@ -72,17 +76,20 @@ def _telegram_message_reply(text: str | None) -> str:
     command = _command_name(text) if text else ""
     if command == "/start":
         return (
-            "Welcome to RNR! I can log completed strength workouts. Send one in "
-            "your own words; I will show you the details and ask before saving. "
-            "You can send a correction while a preview is pending. "
+            "Welcome to RNR! Log a full completed workout in one message, or use "
+            "/startworkout to log sets during a gym session. Then use /endworkout "
+            "to review and confirm the workout, or /cancelworkout to discard it. "
+            "You can correct a pending preview before confirming. "
             "Use /workouts to view, edit, or delete recent sessions, or /summary "
             "for your weekly activity. "
             "Use /meal to log food and /nutrition to see today's estimated intake."
         )
     return (
-        "Send a completed strength workout in your own words. I will show a "
-        "preview with Confirm and Cancel buttons; nothing is saved before you confirm. "
-        "If the preview has a mistake, send a correction and I will show an updated preview. "
+        "Log a full strength workout in one message, or use /startworkout to log "
+        "sets as you train. Use /endworkout to review and confirm, or /cancelworkout "
+        "to discard the in-progress session. Full-workout previews have Confirm and "
+        "Cancel buttons; nothing is saved before confirmation. "
+        "Corrections to a pending preview replace it with an updated preview. "
         "Use /meal to log food and /nutrition to see today's estimated intake. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity."
@@ -156,6 +163,11 @@ def process_inbound_event(job_id: str) -> None:
     extraction_failed = False
     correction_draft_id: UUID | None = None
     correction_exercises: list[ExerciseDraft] | None = None
+    active_workout_target: tuple[
+        UUID, list[ExerciseDraft], str | None, bool
+    ] | None = None
+    active_set_batch: WorkoutSetBatch | None = None
+    active_set_extraction_failed = False
     text = _message_text(payload)
     command = _command_name(text) if text and _is_command(text) else None
     meal_description = _command_arguments(text) if text and command == "/meal" else ""
@@ -163,6 +175,15 @@ def process_inbound_event(job_id: str) -> None:
     nutrition_extraction_failed = False
     nutrition_correction_id: UUID | None = None
     current_nutrition: NutritionExtraction | None = None
+    if (
+        _telegram_callback(payload) is None
+        and _message_is_private(payload)
+        and text
+        and not _is_command(text)
+    ):
+        with session_factory() as session:
+            active_workout_target = _pending_active_workout(session, payload)
+
     if (
         _telegram_callback(payload) is None
         and _message_is_private(payload)
@@ -189,17 +210,29 @@ def process_inbound_event(job_id: str) -> None:
         and text
         and not _is_command(text)
     ):
-        with session_factory() as session:
-            correction_target = _pending_workout_correction(session, payload)
-        if correction_target is not None:
-            correction_draft_id, correction_exercises = correction_target
-        try:
-            if correction_exercises is not None:
-                extraction = correct_workout(text, correction_exercises)
-            else:
-                extraction = extract_workout(text)
-        except WorkoutExtractionError:
-            extraction_failed = True
+        if active_workout_target is not None:
+            _, active_exercises, current_exercise, expired = active_workout_target
+            if not expired:
+                try:
+                    active_set_batch = extract_workout_sets(
+                        text,
+                        [exercise.name for exercise in active_exercises],
+                        current_exercise,
+                    )
+                except WorkoutExtractionError:
+                    active_set_extraction_failed = True
+        else:
+            with session_factory() as session:
+                correction_target = _pending_workout_correction(session, payload)
+            if correction_target is not None:
+                correction_draft_id, correction_exercises = correction_target
+            try:
+                if correction_exercises is not None:
+                    extraction = correct_workout(text, correction_exercises)
+                else:
+                    extraction = extract_workout(text)
+            except WorkoutExtractionError:
+                extraction_failed = True
 
     with session_factory() as session:
         with session.begin():
@@ -313,6 +346,39 @@ def process_inbound_event(job_id: str) -> None:
                                     chat_id,
                                     _workout_summary_reply(session, user_id),
                                 )
+                            elif command == "/startworkout" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, start a workout in a private chat with RNR.",
+                                )
+                            elif command == "/startworkout":
+                                _start_active_workout(session, user_id, chat_id)
+                            elif command == "/endworkout" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, end a workout in a private chat with RNR.",
+                                )
+                            elif command == "/endworkout":
+                                _end_active_workout(session, user_id, chat_id)
+                            elif command == "/cancelworkout" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, cancel a workout in a private chat with RNR.",
+                                )
+                            elif command == "/cancelworkout":
+                                _cancel_active_workout(session, user_id, chat_id)
                             elif command == "/nutrition" and not _message_is_private(
                                 event.payload
                             ):
@@ -394,6 +460,21 @@ def process_inbound_event(job_id: str) -> None:
                                 user_id,
                                 chat_id,
                                 "For privacy, send workout or meal details in a private chat with RNR.",
+                            )
+                        elif active_workout_target is not None:
+                            active_id, active_exercises, current_exercise, expired = (
+                                active_workout_target
+                            )
+                            _handle_active_workout_set(
+                                session,
+                                user_id,
+                                chat_id,
+                                active_id,
+                                active_exercises,
+                                current_exercise,
+                                expired,
+                                active_set_batch,
+                                active_set_extraction_failed,
                             )
                         elif extraction_failed:
                             if correction_draft_id is not None:
@@ -815,6 +896,289 @@ def _pending_workout_correction(
     return draft.id, extraction.exercises
 
 
+def _pending_active_workout(
+    session: Session, payload: dict[str, object]
+) -> tuple[UUID, list[ExerciseDraft], str | None, bool] | None:
+    identity = _telegram_identity(payload)
+    if identity is None:
+        return None
+    provider_user_id, provider_chat_id = identity
+    if provider_chat_id is None:
+        return None
+    link = session.scalar(
+        select(ChannelUserLink).where(
+            ChannelUserLink.provider == "telegram",
+            ChannelUserLink.provider_user_id == provider_user_id,
+            ChannelUserLink.provider_chat_id == provider_chat_id,
+        )
+    )
+    if link is None:
+        return None
+    active = session.scalar(
+        select(ActiveWorkoutSession).where(
+            ActiveWorkoutSession.user_id == link.user_id
+        )
+    )
+    if active is None:
+        return None
+    expired = _is_expired(active.expires_at)
+    if expired or not active.exercises:
+        return active.id, [], active.current_exercise, expired
+    extraction = WorkoutExtraction.model_validate(
+        {"status": "workout", "exercises": active.exercises}
+    )
+    return active.id, extraction.exercises, active.current_exercise, False
+
+
+def _start_active_workout(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+) -> None:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    pending = session.scalar(
+        select(WorkoutDraft)
+        .where(WorkoutDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if pending is not None and _is_expired(pending.expires_at):
+        session.delete(pending)
+        session.flush()
+        pending = None
+    if pending is not None:
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "You have a workout waiting for confirmation. Confirm or cancel it before starting another.",
+        )
+        return
+
+    active = session.scalar(
+        select(ActiveWorkoutSession)
+        .where(ActiveWorkoutSession.user_id == user_id)
+        .with_for_update()
+    )
+    if active is not None and _is_expired(active.expires_at):
+        session.delete(active)
+        session.flush()
+        active = None
+    if active is not None:
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "A workout is already in progress. Log sets, use /endworkout to review and save, "
+            "or /cancelworkout to discard it.",
+        )
+        return
+
+    now = datetime.now(UTC)
+    session.add(
+        ActiveWorkoutSession(
+            user_id=user_id,
+            exercises=[],
+            current_exercise=None,
+            started_at=now,
+            expires_at=now + ACTIVE_WORKOUT_TTL,
+        )
+    )
+    _add_text_outbox(
+        session,
+        user_id,
+        chat_id,
+        "Workout started. Send each set as a message, for example "
+        "'Deadlift 8 reps 80 kg'. Later sets can omit the exercise name "
+        "(for example '6 reps 100 kg'). Use /endworkout to review and confirm "
+        "the full workout, or /cancelworkout to discard it. Sessions expire after 8 hours.",
+    )
+
+
+def _cancel_active_workout(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+) -> None:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    active = session.scalar(
+        select(ActiveWorkoutSession)
+        .where(ActiveWorkoutSession.user_id == user_id)
+        .with_for_update()
+    )
+    if active is None:
+        reply = "There is no workout session in progress."
+    elif _is_expired(active.expires_at):
+        session.delete(active)
+        reply = "That workout session expired. Nothing was saved."
+    else:
+        session.delete(active)
+        reply = "Workout session canceled. Nothing was saved."
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
+def _end_active_workout(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+) -> None:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    active = session.scalar(
+        select(ActiveWorkoutSession)
+        .where(ActiveWorkoutSession.user_id == user_id)
+        .with_for_update()
+    )
+    if active is None:
+        _add_text_outbox(session, user_id, chat_id, "There is no workout session in progress.")
+        return
+    if _is_expired(active.expires_at):
+        session.delete(active)
+        _add_text_outbox(
+            session, user_id, chat_id, "That workout session expired. Nothing was saved."
+        )
+        return
+    if not active.exercises:
+        session.delete(active)
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "No sets were recorded, so the empty workout session was discarded.",
+        )
+        return
+
+    pending = session.scalar(
+        select(WorkoutDraft)
+        .where(WorkoutDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if pending is not None:
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "You already have a workout waiting for confirmation. Handle it before ending this session.",
+        )
+        return
+
+    now = datetime.now(UTC)
+    workout = WorkoutExtraction.model_validate(
+        {"status": "workout", "exercises": active.exercises}
+    )
+    draft = WorkoutDraft(
+        user_id=user_id,
+        exercises=[exercise.model_dump(mode="json") for exercise in workout.exercises],
+        started_at=active.started_at,
+        ended_at=now,
+        expires_at=now + WORKOUT_DRAFT_TTL,
+    )
+    session.add(draft)
+    session.flush()
+    session.delete(active)
+    _add_text_outbox(
+        session,
+        user_id,
+        chat_id,
+        "Workout session complete. Review your sets:\n"
+        + format_workout_preview(workout.exercises),
+        _workout_reply_markup(draft.id),
+    )
+
+
+def _handle_active_workout_set(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    active_id: UUID,
+    previous_exercises: list[ExerciseDraft],
+    previous_current_exercise: str | None,
+    was_expired: bool,
+    batch: WorkoutSetBatch | None,
+    extraction_failed: bool,
+) -> None:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    active = session.scalar(
+        select(ActiveWorkoutSession)
+        .where(
+            ActiveWorkoutSession.id == active_id,
+            ActiveWorkoutSession.user_id == user_id,
+        )
+        .with_for_update()
+    )
+    if active is None:
+        reply = "There is no active workout session. Nothing was added."
+    elif was_expired or _is_expired(active.expires_at):
+        session.delete(active)
+        reply = "Your workout session expired. Nothing from this message was added or saved."
+    elif (
+        active.current_exercise != previous_current_exercise
+        or active.exercises
+        != [exercise.model_dump(mode="json") for exercise in previous_exercises]
+    ):
+        reply = "Your workout changed while this set was being processed. Please send it again."
+    elif extraction_failed or batch is None:
+        reply = "I couldn't process that set right now. Nothing was added; please try again."
+    elif batch.status == "not_workout":
+        reply = (
+            "I couldn't identify a completed set. Nothing was added. Send a set like "
+            "'Deadlift 8 reps 80 kg' or '6 reps 100 kg'."
+        )
+    elif batch.status == "needs_clarification":
+        reply = (
+            "I couldn't confidently identify the exercise, reps, or weight. Nothing was added. "
+            "Please clarify the set."
+        )
+    else:
+        grouped: dict[str, ExerciseDraft] = {
+            exercise.name.casefold(): exercise for exercise in previous_exercises
+        }
+        try:
+            for entry in batch.entries:
+                exercise_key = entry.exercise.casefold()
+                existing = grouped.get(exercise_key)
+                if existing is None:
+                    grouped[exercise_key] = ExerciseDraft(
+                        name=entry.exercise,
+                        sets=[entry.set],
+                    )
+                else:
+                    grouped[exercise_key] = ExerciseDraft(
+                        name=existing.name,
+                        sets=[*existing.sets, entry.set],
+                    )
+            updated = WorkoutExtraction.model_validate(
+                {"status": "workout", "exercises": list(grouped.values())}
+            )
+        except ValidationError:
+            reply = (
+                "This workout reached its supported limit of 8 exercises or 30 sets. "
+                "End the session to review and save it, or cancel it."
+            )
+        else:
+            active.exercises = [
+                exercise.model_dump(mode="json") for exercise in updated.exercises
+            ]
+            active.current_exercise = grouped[batch.entries[-1].exercise.casefold()].name
+            active.expires_at = datetime.now(UTC) + ACTIVE_WORKOUT_TTL
+            set_count = sum(len(exercise.sets) for exercise in updated.exercises)
+            exercise_count = len(updated.exercises)
+            set_label = "set" if len(batch.entries) == 1 else "sets"
+            reply = (
+                f"Recorded {len(batch.entries)} {set_label}. "
+                f"Session total: {set_count} sets across {exercise_count} "
+                f"{'exercise' if exercise_count == 1 else 'exercises'}. "
+                "Send another set or use /endworkout to review."
+            )
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
 def _workout_reply_markup(draft_id: UUID) -> dict[str, object]:
     return {
         "inline_keyboard": [
@@ -1198,6 +1562,8 @@ def _handle_workout_correction(
     else:
         original_created_at = draft.created_at
         original_expires_at = draft.expires_at
+        started_at = draft.started_at
+        ended_at = draft.ended_at
         target_session_id = draft.target_session_id
         session.delete(draft)
         session.flush()
@@ -1210,6 +1576,8 @@ def _handle_workout_correction(
             ],
             created_at=original_created_at,
             expires_at=original_expires_at,
+            started_at=started_at,
+            ended_at=ended_at,
         )
         session.add(updated_draft)
         session.flush()
@@ -1247,6 +1615,18 @@ def _start_workout_edit(
         .where(UserProfile.id == user_id)
         .with_for_update()
     )
+    active_session = session.scalar(
+        select(ActiveWorkoutSession)
+        .where(ActiveWorkoutSession.user_id == user_id)
+        .with_for_update()
+    )
+    if active_session is not None and _is_expired(active_session.expires_at):
+        session.delete(active_session)
+        session.flush()
+        active_session = None
+    if active_session is not None:
+        return "Finish or cancel your in-progress workout before editing a saved one."
+
     pending_draft = session.scalar(
         select(WorkoutDraft).where(WorkoutDraft.user_id == user_id).with_for_update()
     )
@@ -1478,7 +1858,11 @@ def _handle_workout_callback(
                 session.delete(draft)
                 feedback = "Workout updated."
         else:
-            workout = WorkoutSession(user_id=user_id, started_at=draft.created_at)
+            workout = WorkoutSession(
+                user_id=user_id,
+                started_at=draft.started_at or draft.created_at,
+                ended_at=draft.ended_at,
+            )
             session.add(workout)
             session.flush()
             extraction = WorkoutExtraction.model_validate(

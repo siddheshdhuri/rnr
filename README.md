@@ -8,9 +8,12 @@ The API accepts Telegram webhook updates only after validating
 queue. Telegram retries are deduplicated; queue or database outages return a
 retryable `503`. The worker resolves Telegram identities and creates the
 initial profile/link rows. It replies to `/start`, `/help`, and other messages
-through a PostgreSQL outbox, retrying failed Telegram sends. Text describing a
-completed strength workout is extracted by the DigitalOcean Agent endpoint and
-saved only after the user confirms the preview. The private-chat `/workouts`
+through a PostgreSQL outbox, retrying failed Telegram sends. A completed
+strength workout can be sent in one message, or users can `/startworkout` and
+log sets as they train; `/endworkout` shows the complete review before saving,
+and `/cancelworkout` discards an active session. Sets are extracted by the
+DigitalOcean Agent endpoint; nothing is persisted as a workout until the final
+confirmation. The private-chat `/workouts`
 command shows recent confirmed sessions and their set details. The private-chat
 `/summary` command reports workouts and sets for the last seven UTC calendar days,
 compares them with the preceding seven days, and includes a text chart of workouts
@@ -84,9 +87,10 @@ Outbox delivery retries with increasing delays and marks messages failed after
 eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
 message but the response is lost, a retry can send a duplicate.
 
-Workout confirmation/edit drafts, nutrition confirmation drafts, and fiber
-tracking require Alembic revisions `0003_workout_edit_drafts`,
-`0004_nutrition_drafts`, and `0005_nutrition_fiber`. Run
+Workout confirmation/edit drafts, nutrition confirmation drafts, fiber
+tracking, and live workout sessions require Alembic revisions
+`0003_workout_edit_drafts`, `0004_nutrition_drafts`, `0005_nutrition_fiber`,
+and `0006_live_workout_sessions`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 

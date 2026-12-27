@@ -73,6 +73,36 @@ class WorkoutExtraction(BaseModel):
         return self
 
 
+class WorkoutSetEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    exercise: str = Field(min_length=1, max_length=80)
+    set: WorkoutSetDraft
+
+    @field_validator("exercise")
+    @classmethod
+    def normalize_exercise(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("exercise name cannot be blank")
+        return normalized
+
+
+class WorkoutSetBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["sets", "not_workout", "needs_clarification"]
+    entries: list[WorkoutSetEntry] = Field(default_factory=list, max_length=30)
+
+    @model_validator(mode="after")
+    def validate_batch(self) -> "WorkoutSetBatch":
+        if self.status == "sets" and not self.entries:
+            raise ValueError("a set batch must include at least one set")
+        if self.status != "sets" and self.entries:
+            raise ValueError("non-set responses must not include set entries")
+        return self
+
+
 def classify_exercise(name: str) -> Literal["Upper body", "Lower body", "Unclassified"]:
     normalized = " ".join(re.findall(r"[a-z0-9]+", name.casefold()))
     tokens = set(normalized.split())
