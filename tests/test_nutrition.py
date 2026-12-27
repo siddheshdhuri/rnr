@@ -23,11 +23,12 @@ from app.db.models import (
     ChannelUserLink,
     InboundEvent,
     NutritionDraft,
+    NutritionGoal,
     NutritionLog,
     OutboxMessage,
     UserProfile,
 )
-from app.worker import _nutrition_day_bounds, process_inbound_event
+from app.worker import _nutrition_day_bounds, _weekly_nutrition_reply, process_inbound_event
 
 
 def _meal(
@@ -618,6 +619,255 @@ class NutritionWorkerTests(unittest.TestCase):
             )
         self.assertIn("view or manage saved meals in a private chat", group_reply)
         self.assertNotIn("2 eggs and toast", group_reply)
+
+    def test_meal_history_paginates_and_preserves_local_date_filter(self) -> None:
+        user_id = self._user_id()
+        selected = date(2024, 3, 10)
+        timezone = ZoneInfo("America/Los_Angeles")
+        start, end = _nutrition_day_bounds(selected, timezone)
+        with self.session_factory() as session, session.begin():
+            profile = session.get(UserProfile, user_id)
+            assert profile is not None
+            profile.timezone = timezone.key
+            for index in range(12):
+                session.add(
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=start + timedelta(minutes=index),
+                        description=f"meal {index}",
+                        calories=100,
+                    )
+                )
+            session.add_all(
+                [
+                    NutritionLog(user_id=user_id, consumed_at=start - timedelta(seconds=1), description="outside before"),
+                    NutritionLog(user_id=user_id, consumed_at=end, description="outside after"),
+                ]
+            )
+
+        self._send(self._meal_payload("130", "/meals 2024-03-10"), "130")
+        with self.session_factory() as session:
+            first = next(
+                message for message in session.scalars(select(OutboxMessage))
+                if message.provider_message_id == "130"
+            )
+            self.assertIn("Date: 2024-03-10 (America/Los_Angeles)", first.payload["text"])
+            self.assertIn("meal 11", first.payload["text"])
+            self.assertNotIn("meal 0\n", first.payload["text"])
+            self.assertNotIn("outside", first.payload["text"])
+            keyboard = first.payload["reply_markup"]["inline_keyboard"]
+            older = keyboard[-1][0]["callback_data"]
+            self.assertEqual(older, "nutrition:page:1:2024-03-10")
+            self.assertLessEqual(len(older.encode()), 64)
+
+        next_job = self._create_job(self._callback_payload("older-meals", older), "131")
+        with (
+            patch("app.worker.answer_callback_query") as answer,
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="131"),
+        ):
+            process_inbound_event(next_job)
+        answer.assert_called_once_with("older-meals", "Meal history updated.")
+        with self.session_factory() as session:
+            second = next(
+                message for message in session.scalars(select(OutboxMessage))
+                if message.provider_message_id == "131"
+            )
+            self.assertIn("Page 2", second.payload["text"])
+            self.assertIn("meal 0", second.payload["text"])
+            self.assertIn("meal 1\n", second.payload["text"])
+            self.assertNotIn("outside", second.payload["text"])
+            self.assertEqual(
+                second.payload["reply_markup"]["inline_keyboard"][-1][0]["callback_data"],
+                "nutrition:page:0:2024-03-10",
+            )
+
+    def test_meal_history_invalid_date_and_empty_page_are_explicit(self) -> None:
+        self._send(self._meal_payload("132", "/meals 2024-02-30"), "132")
+        self._send(self._meal_payload("133", "/meals 2024-03-10"), "133")
+        with self.session_factory() as session:
+            messages = list(session.scalars(select(OutboxMessage)))
+            invalid = next(message for message in messages if message.provider_message_id == "132")
+            empty = next(message for message in messages if message.provider_message_id == "133")
+        self.assertIn("valid date", invalid.payload["text"])
+        self.assertIn("No confirmed meals found", empty.payload["text"])
+
+    def test_meal_history_keeps_long_descriptions_navigable_and_scoped(self) -> None:
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            other_profile = UserProfile()
+            session.add(other_profile)
+            session.flush()
+            session.add(
+                NutritionLog(
+                    user_id=other_profile.id,
+                    consumed_at=datetime.now(UTC),
+                    description="another person's meal",
+                )
+            )
+            for index in range(11):
+                session.add(
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=datetime.now(UTC) - timedelta(minutes=index),
+                        description=f"meal {index} " + ("\U0001f34e" * 1000),
+                        calories=10000,
+                        protein_grams=2000,
+                        carbohydrates_grams=2000,
+                        fat_grams=2000,
+                        fiber_grams=2000,
+                    )
+                )
+        self._send(self._meal_payload("136", "/meals"), "136")
+        with self.session_factory() as session:
+            first = next(
+                message for message in session.scalars(select(OutboxMessage))
+                if message.provider_message_id == "136"
+            )
+            self.assertLessEqual(len(first.payload["text"]), 3500)
+            self.assertLessEqual(len(first.payload["text"].encode("utf-16-le")) // 2, 4096)
+            self.assertNotIn("another person's meal", first.payload["text"])
+            self.assertEqual(len(first.payload["reply_markup"]["inline_keyboard"]), 11)
+            older = first.payload["reply_markup"]["inline_keyboard"][-1][0]["callback_data"]
+        next_job = self._create_job(self._callback_payload("older-long", older), "137")
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="137"),
+        ):
+            process_inbound_event(next_job)
+        with self.session_factory() as session:
+            second = next(
+                message for message in session.scalars(select(OutboxMessage))
+                if message.provider_message_id == "137"
+            )
+        self.assertIn("meal 10", second.payload["text"])
+        self.assertNotIn("another person's meal", second.payload["text"])
+
+    def test_meal_page_callback_rejects_group_and_invalid_page(self) -> None:
+        self._save_meal("private meal")
+        group_callback = self._callback_payload(
+            "group-page", "nutrition:page:1:all"
+        )
+        group_callback["callback_query"]["message"]["chat"] = {
+            "id": -100, "type": "group"
+        }
+        group_job = self._create_job(group_callback, "138")
+        with (
+            patch("app.worker.answer_callback_query") as answer,
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message") as send,
+        ):
+            process_inbound_event(group_job)
+        self.assertIn("only available in your private chat", answer.call_args.args[1])
+        send.assert_not_called()
+        invalid_job = self._create_job(
+            self._callback_payload("invalid-page", "nutrition:page:-1:all"), "139"
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(invalid_job)
+        self.assertIn("page is invalid", answer.call_args.args[1])
+
+    def test_weekly_summary_uses_local_days_and_flags_missing_nutrients(self) -> None:
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            profile = session.get(UserProfile, user_id)
+            assert profile is not None
+            profile.timezone = "America/Los_Angeles"
+            session.add(
+                NutritionGoal(
+                    user_id=user_id,
+                    goal="recomp",
+                    calories=2000,
+                    protein_grams=100,
+                    carbohydrates_grams=200,
+                    fat_grams=60,
+                    fiber_grams=30,
+                )
+            )
+            for consumed_at, calories, fiber in (
+                (datetime(2024, 3, 10, 7, 30, tzinfo=UTC), 400, 5),
+                (datetime(2024, 3, 9, 19, 0, tzinfo=UTC), 200, None),
+                (datetime(2024, 3, 10, 8, 30, tzinfo=UTC), 600, 5),
+                (datetime(2024, 3, 11, 7, 0, tzinfo=UTC), 9000, 9),
+            ):
+                session.add(
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=consumed_at,
+                        description="meal",
+                        calories=calories,
+                        protein_grams=20,
+                        carbohydrates_grams=30,
+                        fat_grams=10,
+                        fiber_grams=fiber,
+                    )
+                )
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2024, 3, 10, 12, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        with patch("app.worker.datetime", FixedDateTime), self.session_factory() as session:
+            reply = _weekly_nutrition_reply(session, user_id)
+        self.assertIn("2024-03-04 to 2024-03-10 (America/Los_Angeles", reply)
+        self.assertIn("Meals logged on 2 of 7 days", reply)
+        self.assertIn("2024-03-09: #################### ~600 kcal", reply)
+        self.assertIn("2024-03-10: #################### ~600 kcal", reply)
+        self.assertIn("2024-03-08: not logged", reply)
+        self.assertIn("Calories: ~600.0 kcal/day / 2000 kcal target (30%)", reply)
+        self.assertIn("Fiber: ~5.0 g/day (incomplete: 1 meal(s) missing estimate)", reply)
+        self.assertNotIn("9000", reply)
+
+    def test_weekly_summary_command_empty_and_private(self) -> None:
+        self._send(self._meal_payload("134", "/nutritionweek"), "134")
+        self._send(
+            {
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": -100, "type": "group"},
+                    "text": "/nutritionweek",
+                }
+            },
+            "135",
+        )
+        with self.session_factory() as session:
+            messages = list(session.scalars(select(OutboxMessage)))
+            private = next(message for message in messages if message.provider_message_id == "134")
+            group = next(message for message in messages if message.provider_message_id == "135")
+        self.assertIn("No meals recorded during this period", private.payload["text"])
+        self.assertIn("view weekly nutrition in a private chat", group.payload["text"])
+        self.assertNotIn("Meals logged on", group.payload["text"])
+
+    def test_weekly_summary_handles_zero_and_missing_estimates_without_targets(self) -> None:
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            session.add(
+                NutritionLog(
+                    user_id=user_id,
+                    consumed_at=datetime.now(UTC),
+                    calories=0,
+                    protein_grams=0,
+                    carbohydrates_grams=0,
+                    fat_grams=0,
+                    fiber_grams=None,
+                )
+            )
+        self._send(self._meal_payload("140", "/nutritionweek"), "140")
+        with self.session_factory() as session:
+            message = next(
+                item for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "140"
+            )
+        self.assertIn("- ~0 kcal", message.payload["text"])
+        self.assertIn("Calories: ~0.0 kcal/day", message.payload["text"])
+        self.assertIn("Fiber: not recorded", message.payload["text"])
+        self.assertIn("Targets not set", message.payload["text"])
 
     def test_confirmed_meal_edit_requires_correction_and_confirmation(self) -> None:
         consumed_at = datetime.now(UTC) - timedelta(days=2)

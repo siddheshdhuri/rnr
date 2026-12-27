@@ -30,10 +30,18 @@ and fiber totals. Users can set an IANA timezone in a private chat with
 have not set one use UTC by default. Local day boundaries are converted to UTC
 for database queries, including daylight-saving transitions, and meal times are
 shown in the configured timezone.
-The private-chat `/meals` command lists the 10 most recent confirmed meals
-with Edit and Delete actions. Editing creates a temporary estimate preview and
+The private-chat `/meals` command lists confirmed meals 10 at a time with
+Older/Newer buttons. `/meals YYYY-MM-DD` filters by a local calendar date;
+meals without a consumption time use their saved time. Edit and Delete actions
+remain available on each page. Editing creates a temporary estimate preview and
 does not change the saved meal until confirmation; the original logged time is
 preserved. Deleting requires a second confirmation.
+The private-chat `/nutritionweek` command shows the last seven local calendar
+days, including today, with a text calorie chart and average daily calories,
+macros, and fiber. Averages use only days with logged meals and compare complete
+nutrient estimates with the current daily targets, if set. Missing estimates are
+marked incomplete; unlogged days are not treated as zero intake. Historical
+meals without a consumption time are excluded from these daily totals.
 Optional `/setgoals` guides adults through age, equation sex marker, height,
 weight, weekly training sessions, average steps, and primary goal; it shows a
 proposal and saves nothing until the user confirms. The calculation uses

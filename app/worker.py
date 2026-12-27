@@ -124,6 +124,7 @@ def _telegram_message_reply(text: str | None) -> str:
             "for your weekly activity. "
             "Use /meal to log food, /nutrition to see today's intake, and "
             "/meals to browse or manage saved meals, and "
+            "/nutritionweek for a weekly nutrition summary. Use "
             "/setgoals to propose optional daily targets. "
             "Use /timezone Europe/London to set your local timezone."
         )
@@ -135,6 +136,7 @@ def _telegram_message_reply(text: str | None) -> str:
         "Corrections to a pending preview replace it with an updated preview. "
         "Use /meal to log food, /nutrition to see today's intake, and "
         "/meals to browse or manage saved meals, and "
+        "/nutritionweek for a weekly nutrition summary. Use "
         "/setgoals to propose optional daily targets. "
         "Use /timezone Europe/London to set your local timezone. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
@@ -498,15 +500,40 @@ def process_inbound_event(job_id: str) -> None:
                                     "For privacy, view or manage saved meals in a private chat with RNR.",
                                 )
                             elif command == "/meals":
-                                reply, reply_markup = _recent_meals_reply(
-                                    session, user_id
-                                )
+                                date_argument = _command_arguments(text)
+                                try:
+                                    selected_date = _parse_meals_date(date_argument)
+                                except ValueError:
+                                    reply = (
+                                        "Use /meals or /meals YYYY-MM-DD with a valid date."
+                                    )
+                                    reply_markup = None
+                                else:
+                                    reply, reply_markup = _recent_meals_reply(
+                                        session, user_id, selected_date=selected_date
+                                    )
                                 _add_text_outbox(
                                     session,
                                     user_id,
                                     chat_id,
                                     reply,
                                     reply_markup,
+                                )
+                            elif command == "/nutritionweek" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, view weekly nutrition in a private chat with RNR.",
+                                )
+                            elif command == "/nutritionweek":
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    _weekly_nutrition_reply(session, user_id),
                                 )
                             elif command == "/timezone" and not _message_is_private(
                                 event.payload
@@ -1491,62 +1518,216 @@ def _nutrition_day_bounds(today: date, timezone: ZoneInfo) -> tuple[datetime, da
     return local_start.astimezone(UTC), local_end.astimezone(UTC)
 
 
+def _parse_meals_date(value: str) -> date | None:
+    if not value:
+        return None
+    try:
+        selected = date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("Invalid date") from None
+    if value != selected.isoformat() or not 2 <= selected.year <= 9998:
+        raise ValueError("Invalid date")
+    return selected
+
+
 def _recent_meals_reply(
-    session: Session, user_id: UUID
+    session: Session,
+    user_id: UUID,
+    *,
+    page: int = 0,
+    selected_date: date | None = None,
 ) -> tuple[str, dict[str, object] | None]:
+    user_timezone, _, invalid_timezone = _user_timezone(session, user_id)
+    logged_at_column = func.coalesce(NutritionLog.consumed_at, NutritionLog.created_at)
+    query = select(NutritionLog).where(NutritionLog.user_id == user_id)
+    if selected_date is not None:
+        day_start, day_end = _nutrition_day_bounds(selected_date, user_timezone)
+        query = query.where(logged_at_column >= day_start, logged_at_column < day_end)
     meals = list(
         session.scalars(
-            select(NutritionLog)
-            .where(NutritionLog.user_id == user_id)
-            .order_by(
-                func.coalesce(NutritionLog.consumed_at, NutritionLog.created_at).desc()
-            )
-            .limit(RECENT_NUTRITION_LIMIT)
+            query.order_by(logged_at_column.desc(), NutritionLog.id.desc())
+            .offset(page * RECENT_NUTRITION_LIMIT)
+            .limit(RECENT_NUTRITION_LIMIT + 1)
         )
     )
-    if not meals:
-        return "No confirmed meals saved yet. Use /meal to log and confirm a meal.", None
+    has_older = len(meals) > RECENT_NUTRITION_LIMIT
+    meals = meals[:RECENT_NUTRITION_LIMIT]
 
-    user_timezone, _, _ = _user_timezone(session, user_id)
     lines = ["Recent confirmed meals:"]
+    if selected_date is not None:
+        lines.append(f"Date: {selected_date.isoformat()} ({user_timezone.key})")
+    lines.append(f"Page {page + 1}. Filter with /meals YYYY-MM-DD.")
+    if invalid_timezone:
+        lines.append("Your saved timezone is invalid; using UTC. Update it with /timezone.")
     displayed_meals: list[NutritionLog] = []
     for index, meal in enumerate(meals, start=1):
         logged_at = meal.consumed_at or meal.created_at
         if logged_at.tzinfo is None:
             logged_at = logged_at.replace(tzinfo=UTC)
         logged_at = logged_at.astimezone(user_timezone)
+        description = " ".join((meal.description or "Meal details unavailable").split())
+        if len(description) > 90:
+            description = description[:87] + "..."
+        time_note = " (saved time)" if meal.consumed_at is None else ""
         block = (
             f"Meal {index} - {logged_at:%Y-%m-%d %H:%M} ({user_timezone.key})\n"
-            f"{meal.description or 'Meal details unavailable'}\n"
+            f"{description}{time_note}\n"
             f"{_nutrition_amount(meal.calories, 'kcal')}; "
             f"P {_nutrition_amount(meal.protein_grams, 'g')}; "
             f"C {_nutrition_amount(meal.carbohydrates_grams, 'g')}; "
             f"F {_nutrition_amount(meal.fat_grams, 'g')}; "
             f"fiber {_nutrition_amount(meal.fiber_grams, 'g')}"
         )
-        if len("\n\n".join([*lines, block])) + 100 > WORKOUT_HISTORY_MESSAGE_LIMIT:
-            break
         lines.extend(["", block])
         displayed_meals.append(meal)
-    if len(displayed_meals) < len(meals):
-        lines.extend(
-            ["", f"{len(meals) - len(displayed_meals)} older meal(s) omitted to fit this message."]
-        )
-    return "\n".join(lines), {
-        "inline_keyboard": [
-            [
-                {
-                    "text": f"Edit #{index}",
-                    "callback_data": f"nutrition:edit:{meal.id}",
-                },
-                {
-                    "text": f"Delete #{index}",
-                    "callback_data": f"nutrition:delete:{meal.id}",
-                },
-            ]
-            for index, meal in enumerate(displayed_meals, start=1)
+    if not meals:
+        lines.extend([
+            "",
+            (
+                "No confirmed meals on this page."
+                if page
+                else "No confirmed meals found for this selection. Use /meal to log food."
+            ),
+        ])
+    keyboard: list[list[dict[str, str]]] = [
+        [
+            {
+                "text": f"Edit #{index}",
+                "callback_data": f"nutrition:edit:{meal.id}",
+            },
+            {
+                "text": f"Delete #{index}",
+                "callback_data": f"nutrition:delete:{meal.id}",
+            },
         ]
-    }
+        for index, meal in enumerate(displayed_meals, start=1)
+    ]
+    date_key = selected_date.isoformat() if selected_date else "all"
+    navigation = []
+    if page > 0:
+        navigation.append(
+            {"text": "Newer", "callback_data": f"nutrition:page:{page - 1}:{date_key}"}
+        )
+    if has_older:
+        navigation.append(
+            {"text": "Older", "callback_data": f"nutrition:page:{page + 1}:{date_key}"}
+        )
+    if navigation:
+        keyboard.append(navigation)
+    return "\n".join(lines), {"inline_keyboard": keyboard} if keyboard else None
+
+
+def _weekly_nutrition_reply(session: Session, user_id: UUID) -> str:
+    user_timezone, timezone_configured, invalid_timezone = _user_timezone(
+        session, user_id
+    )
+    today = datetime.now(user_timezone).date()
+    first_day = today - timedelta(days=6)
+    start, _ = _nutrition_day_bounds(first_day, user_timezone)
+    _, end = _nutrition_day_bounds(today, user_timezone)
+    meals = list(
+        session.scalars(
+            select(NutritionLog).where(
+                NutritionLog.user_id == user_id,
+                NutritionLog.consumed_at >= start,
+                NutritionLog.consumed_at < end,
+            )
+        )
+    )
+    meals_by_day: dict[date, list[NutritionLog]] = defaultdict(list)
+    for meal in meals:
+        consumed_at = meal.consumed_at
+        if consumed_at is None:
+            continue
+        if consumed_at.tzinfo is None:
+            consumed_at = consumed_at.replace(tzinfo=UTC)
+        meals_by_day[consumed_at.astimezone(user_timezone).date()].append(meal)
+
+    goal = session.scalar(
+        select(NutritionGoal).where(NutritionGoal.user_id == user_id)
+    )
+    days_logged = len(meals_by_day)
+    lines = [
+        f"Weekly nutrition: {first_day.isoformat()} to {today.isoformat()} "
+        f"({user_timezone.key}; estimated)",
+        f"Meals logged on {days_logged} of 7 days; today may be incomplete.",
+        "Averages use days with logged meals only, not unlogged days.",
+    ]
+    if invalid_timezone:
+        lines.append("Your saved timezone is invalid; using UTC. Update it with /timezone.")
+    elif not timezone_configured:
+        lines.append("Using UTC by default. Set your local timezone with /timezone.")
+
+    lines.extend(["", "Calories by day (bars scaled to the highest recorded day):"])
+    daily_calories: dict[date, int] = {}
+    for day, day_meals in meals_by_day.items():
+        daily_calories[day] = sum(
+            meal.calories for meal in day_meals if meal.calories is not None
+        )
+    max_calories = max(daily_calories.values(), default=0)
+    for day_offset in range(7):
+        day = first_day + timedelta(days=day_offset)
+        day_meals = meals_by_day.get(day, [])
+        if not day_meals:
+            lines.append(f"{day.isoformat()}: not logged")
+            continue
+        missing = sum(meal.calories is None for meal in day_meals)
+        recorded = len(day_meals) - missing
+        if not recorded:
+            lines.append(f"{day.isoformat()}: calories not recorded")
+            continue
+        total = daily_calories[day]
+        bar_length = max(1, round(total / max_calories * 20)) if total else 0
+        bar = "#" * bar_length or "-"
+        suffix = f"; {missing} meal(s) missing estimate" if missing else ""
+        lines.append(f"{day.isoformat()}: {bar} ~{total} kcal{suffix}")
+
+    if not meals:
+        lines.extend(["", "No meals recorded during this period. Use /meal to log food."])
+        return "\n".join(lines)
+
+    lines.extend(
+        [
+            "",
+            "Average per logged day (approximate):",
+            (
+                f"Compared with current daily targets - {goal_label(goal.goal)}."
+                if goal is not None
+                else "Targets not set. Use /setgoals for optional estimated targets."
+            ),
+        ]
+    )
+    metrics = (
+        (
+            "Calories", [meal.calories for meal in meals],
+            goal.calories if goal else None, "kcal",
+        ),
+        (
+            "Protein", [meal.protein_grams for meal in meals],
+            goal.protein_grams if goal else None, "g",
+        ),
+        (
+            "Carbohydrates", [meal.carbohydrates_grams for meal in meals],
+            goal.carbohydrates_grams if goal else None, "g",
+        ),
+        ("Fat", [meal.fat_grams for meal in meals], goal.fat_grams if goal else None, "g"),
+        ("Fiber", [meal.fiber_grams for meal in meals], goal.fiber_grams if goal else None, "g"),
+    )
+    for label, values, target, unit in metrics:
+        recorded_values = [value for value in values if value is not None]
+        missing = len(values) - len(recorded_values)
+        if not recorded_values:
+            lines.append(f"{label}: not recorded")
+            continue
+        average = sum(recorded_values) / days_logged
+        line = f"{label}: ~{average:.1f} {unit}/day"
+        if missing:
+            line += f" (incomplete: {missing} meal(s) missing estimate)"
+        elif target is not None and target > 0:
+            line += f" / {target} {unit} target ({average / target:.0%})"
+        lines.append(line)
+    lines.append("Progress reflects only logged meals and may be incomplete.")
+    return "\n".join(lines)
 
 
 def _nutrition_amount(value: float | int | None, unit: str) -> str:
@@ -2344,6 +2525,28 @@ def _handle_nutrition_callback(
     feedback = "This meal action is invalid."
     if not is_private_chat:
         feedback = "For privacy, meal actions are only available in your private chat with RNR."
+    elif (
+        len(parts) == 4
+        and parts[:2] == ["nutrition", "page"]
+        and chat_id is not None
+    ):
+        try:
+            page = int(parts[2])
+            if str(page) != parts[2] or not 0 <= page <= 100000:
+                raise ValueError("Invalid page")
+            selected_date = (
+                None if parts[3] == "all" else _parse_meals_date(parts[3])
+            )
+            if parts[3] != "all" and selected_date is None:
+                raise ValueError("Invalid date")
+        except ValueError:
+            feedback = "This meal page is invalid. Use /meals to start again."
+        else:
+            reply, reply_markup = _recent_meals_reply(
+                session, user_id, page=page, selected_date=selected_date
+            )
+            _add_text_outbox(session, user_id, chat_id, reply, reply_markup)
+            feedback = "Meal history updated."
     elif action in ("confirm", "cancel") and target_id is not None:
         draft = session.scalar(
             select(NutritionDraft)
