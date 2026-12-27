@@ -132,6 +132,40 @@ class NutritionLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class NutritionGoal(Base):
+    __tablename__ = "nutrition_goals"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_nutrition_goals_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    goal: Mapped[str] = mapped_column(String(32))
+    calories: Mapped[int] = mapped_column(Integer)
+    protein_grams: Mapped[int] = mapped_column(Integer)
+    carbohydrates_grams: Mapped[int] = mapped_column(Integer)
+    fat_grams: Mapped[int] = mapped_column(Integer)
+    fiber_grams: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class NutritionGoalSetup(Base):
+    __tablename__ = "nutrition_goal_setups"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_nutrition_goal_setups_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    step: Mapped[str] = mapped_column(String(32))
+    answers: Mapped[dict[str, Any]] = mapped_column(JSON)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class PhotoExtraction(Base):
     __tablename__ = "photo_extractions"
 

@@ -1,6 +1,7 @@
 import logging
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
+import math
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -27,6 +28,13 @@ from app.adapters.telegram import (
 )
 from app.core.config import get_settings
 from app.core.nutrition import NutritionExtraction, nutrition_preview
+from app.core.nutrition_goals import (
+    NutritionGoalInputs,
+    NutritionGoalType,
+    NutritionTargets,
+    calculate_nutrition_targets,
+    goal_label,
+)
 from app.core.workout import (
     ExerciseDraft,
     WorkoutExtraction,
@@ -40,6 +48,8 @@ from app.db.models import (
     ChannelUserLink,
     InboundEvent,
     NutritionDraft,
+    NutritionGoal,
+    NutritionGoalSetup,
     NutritionLog,
     OutboxMessage,
     UserProfile,
@@ -57,9 +67,37 @@ OUTBOX_RETRY_DELAYS = (30, 120, 600, 1800, 7200, 21600, 43200)
 OUTBOX_SENDING_TIMEOUT = timedelta(minutes=5)
 WORKOUT_DRAFT_TTL = timedelta(minutes=30)
 ACTIVE_WORKOUT_TTL = timedelta(hours=8)
+NUTRITION_GOAL_SETUP_TTL = timedelta(hours=24)
 RECENT_WORKOUT_LIMIT = 5
 WORKOUT_HISTORY_MESSAGE_LIMIT = 3500
 SUMMARY_MESSAGE_LIMIT = 3500
+NUTRITION_GOAL_STEPS = (
+    "age",
+    "equation_sex",
+    "height_cm",
+    "weight_kg",
+    "training_sessions_per_week",
+    "average_steps_per_day",
+    "goal",
+)
+NUTRITION_GOAL_PROMPTS = {
+    "age": "How old are you in years? This calculator is for adults (18+).",
+    "equation_sex": (
+        "Which sex marker should the Mifflin-St Jeor equation use: female or male? "
+        "This is only the equation's coefficient; reply /cancelgoals if neither fits."
+    ),
+    "height_cm": "What is your height in centimeters? For example: 175",
+    "weight_kg": "What is your current weight in kilograms? For example: 72.5",
+    "training_sessions_per_week": (
+        "How many training sessions do you usually do per week? Send a number from 0 to 14."
+    ),
+    "average_steps_per_day": (
+        "What is your average daily step count? Send a number from 0 to 50000."
+    ),
+    "goal": (
+        "Choose your primary goal: fat loss, recomp, muscle gain, or endurance."
+    ),
+}
 
 
 def _telegram_message(payload: dict[str, object]) -> dict[str, object] | None:
@@ -82,7 +120,8 @@ def _telegram_message_reply(text: str | None) -> str:
             "You can correct a pending preview before confirming. "
             "Use /workouts to view, edit, or delete recent sessions, or /summary "
             "for your weekly activity. "
-            "Use /meal to log food and /nutrition to see today's estimated intake."
+            "Use /meal to log food, /nutrition to see today's intake, and "
+            "/setgoals to propose optional daily targets."
         )
     return (
         "Log a full strength workout in one message, or use /startworkout to log "
@@ -90,7 +129,8 @@ def _telegram_message_reply(text: str | None) -> str:
         "to discard the in-progress session. Full-workout previews have Confirm and "
         "Cancel buttons; nothing is saved before confirmation. "
         "Corrections to a pending preview replace it with an updated preview. "
-        "Use /meal to log food and /nutrition to see today's estimated intake. "
+        "Use /meal to log food, /nutrition to see today's intake, and "
+        "/setgoals to propose optional daily targets. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity."
     )
@@ -175,6 +215,7 @@ def process_inbound_event(job_id: str) -> None:
     nutrition_extraction_failed = False
     nutrition_correction_id: UUID | None = None
     current_nutrition: NutritionExtraction | None = None
+    nutrition_goal_setup_target: tuple[UUID, bool] | None = None
     if (
         _telegram_callback(payload) is None
         and _message_is_private(payload)
@@ -182,7 +223,11 @@ def process_inbound_event(job_id: str) -> None:
         and not _is_command(text)
     ):
         with session_factory() as session:
-            active_workout_target = _pending_active_workout(session, payload)
+            nutrition_goal_setup_target = _pending_nutrition_goal_setup(
+                session, payload
+            )
+            if nutrition_goal_setup_target is None:
+                active_workout_target = _pending_active_workout(session, payload)
 
     if (
         _telegram_callback(payload) is None
@@ -209,6 +254,7 @@ def process_inbound_event(job_id: str) -> None:
         and _message_is_private(payload)
         and text
         and not _is_command(text)
+        and nutrition_goal_setup_target is None
     ):
         if active_workout_target is not None:
             _, active_exercises, current_exercise, expired = active_workout_target
@@ -236,6 +282,11 @@ def process_inbound_event(job_id: str) -> None:
 
     with session_factory() as session:
         with session.begin():
+            session.execute(
+                delete(NutritionGoalSetup).where(
+                    NutritionGoalSetup.expires_at <= datetime.now(UTC)
+                )
+            )
             job = session.get(AgentJob, UUID(job_id))
             if job is None:
                 raise ValueError("Inbound event job does not exist")
@@ -295,6 +346,12 @@ def process_inbound_event(job_id: str) -> None:
                     callback = _telegram_callback(event.payload)
                     callback_data = callback.get("data") if callback else None
                     if isinstance(callback_data, str) and callback_data.startswith(
+                        "nutrition_goals:"
+                    ):
+                        _handle_nutrition_goal_callback(
+                            session, user_id, event.payload
+                        )
+                    elif isinstance(callback_data, str) and callback_data.startswith(
                         "nutrition:"
                     ):
                         _handle_nutrition_callback(session, user_id, event.payload)
@@ -310,7 +367,31 @@ def process_inbound_event(job_id: str) -> None:
 
                     if chat_id is not None:
                         if text and _is_command(text):
-                            if command == "/workouts" and not _message_is_private(
+                            if command == "/setgoals" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, set nutrition targets in a private chat with RNR.",
+                                )
+                            elif command == "/setgoals":
+                                _start_nutrition_goal_setup(session, user_id, chat_id)
+                            elif command in ("/cancelgoals", "/cleargoals") and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, manage nutrition targets in a private chat with RNR.",
+                                )
+                            elif command == "/cancelgoals":
+                                _cancel_nutrition_goal_setup(session, user_id, chat_id)
+                            elif command == "/cleargoals":
+                                _clear_nutrition_goals(session, user_id, chat_id)
+                            elif command == "/workouts" and not _message_is_private(
                                 event.payload
                             ):
                                 _add_text_outbox(
@@ -460,6 +541,16 @@ def process_inbound_event(job_id: str) -> None:
                                 user_id,
                                 chat_id,
                                 "For privacy, send workout or meal details in a private chat with RNR.",
+                            )
+                        elif nutrition_goal_setup_target is not None and text is not None:
+                            setup_id, expired = nutrition_goal_setup_target
+                            _handle_nutrition_goal_setup_answer(
+                                session,
+                                user_id,
+                                chat_id,
+                                setup_id,
+                                text,
+                                expired,
                             )
                         elif active_workout_target is not None:
                             active_id, active_exercises, current_exercise, expired = (
@@ -726,6 +817,451 @@ def _workout_summary_reply(session: Session, user_id: UUID) -> str:
     return "\n".join(lines)
 
 
+def _pending_nutrition_goal_setup(
+    session: Session,
+    payload: dict[str, object],
+) -> tuple[UUID, bool] | None:
+    identity = _telegram_identity(payload)
+    if identity is None:
+        return None
+    provider_user_id, provider_chat_id = identity
+    if provider_chat_id is None:
+        return None
+    link = session.scalar(
+        select(ChannelUserLink).where(
+            ChannelUserLink.provider == "telegram",
+            ChannelUserLink.provider_user_id == provider_user_id,
+            ChannelUserLink.provider_chat_id == provider_chat_id,
+        )
+    )
+    if link is None:
+        return None
+    setup = session.scalar(
+        select(NutritionGoalSetup).where(
+            NutritionGoalSetup.user_id == link.user_id
+        )
+    )
+    if setup is None:
+        return None
+    return setup.id, _is_expired(setup.expires_at)
+
+
+def _start_nutrition_goal_setup(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+) -> None:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    active_workout = session.scalar(
+        select(ActiveWorkoutSession)
+        .where(ActiveWorkoutSession.user_id == user_id)
+        .with_for_update()
+    )
+    if active_workout is not None and _is_expired(active_workout.expires_at):
+        session.delete(active_workout)
+        session.flush()
+        active_workout = None
+    workout_draft = session.scalar(
+        select(WorkoutDraft)
+        .where(WorkoutDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if workout_draft is not None and _is_expired(workout_draft.expires_at):
+        session.delete(workout_draft)
+        session.flush()
+        workout_draft = None
+    if active_workout is not None or workout_draft is not None:
+        _add_text_outbox(
+            session,
+            user_id,
+            chat_id,
+            "Finish or cancel your workout first, then set nutrition targets.",
+        )
+        return
+
+    existing_setup = session.scalar(
+        select(NutritionGoalSetup)
+        .where(NutritionGoalSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if existing_setup is not None:
+        session.delete(existing_setup)
+        session.flush()
+    session.add(
+        NutritionGoalSetup(
+            user_id=user_id,
+            step=NUTRITION_GOAL_STEPS[0],
+            answers={},
+            expires_at=datetime.now(UTC) + NUTRITION_GOAL_SETUP_TTL,
+        )
+    )
+    _add_text_outbox(
+        session,
+        user_id,
+        chat_id,
+        "Let's estimate optional daily nutrition targets. Enter the requested values "
+        "in private chat. Your age, sex marker, height, weight, training, and steps are "
+        "stored only while this setup is pending and deleted after confirmation or cancel. "
+        "They are not kept with your saved targets.\n\n"
+        + NUTRITION_GOAL_PROMPTS[NUTRITION_GOAL_STEPS[0]]
+        + "\nUse /cancelgoals at any time. Existing targets stay active until you confirm new ones.",
+    )
+
+
+def _parse_nutrition_goal_answer(step: str, text: str) -> object:
+    value = text.strip()
+    if step == "equation_sex":
+        normalized = value.casefold()
+        if normalized not in ("female", "male"):
+            raise ValueError("Please reply female or male.")
+        return normalized
+    if step == "goal":
+        normalized = " ".join(value.casefold().replace("-", " ").split())
+        goal_values: dict[str, NutritionGoalType] = {
+            "fat loss": "fat_loss",
+            "cut": "fat_loss",
+            "recomp": "recomp",
+            "maintenance": "recomp",
+            "maintenance recomp": "recomp",
+            "muscle gain": "muscle_gain",
+            "lean bulk": "muscle_gain",
+            "bulk": "muscle_gain",
+            "endurance": "endurance",
+            "performance": "endurance",
+        }
+        if normalized not in goal_values:
+            raise ValueError(
+                "Choose fat loss, recomp, muscle gain, or endurance."
+            )
+        return goal_values[normalized]
+    try:
+        if step in (
+            "age",
+            "training_sessions_per_week",
+            "average_steps_per_day",
+        ):
+            parsed: int | float = int(value)
+        else:
+            parsed = float(value)
+    except ValueError:
+        raise ValueError("Please send a number in the requested format.") from None
+    if isinstance(parsed, float) and not math.isfinite(parsed):
+        raise ValueError("Please send a finite number.")
+    ranges: dict[str, tuple[float, float]] = {
+        "age": (18, 100),
+        "height_cm": (130, 230),
+        "weight_kg": (35, 300),
+        "training_sessions_per_week": (0, 14),
+        "average_steps_per_day": (0, 50000),
+    }
+    minimum, maximum = ranges[step]
+    if not minimum <= parsed <= maximum:
+        raise ValueError(
+            f"Please enter a value from {minimum:g} to {maximum:g}."
+        )
+    return parsed
+
+
+def _nutrition_goal_preview(targets: NutritionTargets) -> str:
+    adjustment = targets.calorie_adjustment_percent
+    adjustment_text = (
+        f"{adjustment:+d}% from estimated maintenance"
+        if adjustment
+        else "maintenance calories"
+    )
+    message = (
+        "Proposed daily nutrition targets (rough estimates):\n"
+        f"Goal: {goal_label(targets.goal)}\n"
+        f"Estimated maintenance: ~{targets.estimated_maintenance_calories} kcal\n"
+        f"Adjustment: {adjustment_text}\n"
+        f"Calories: ~{targets.calories} kcal\n"
+        f"Protein: ~{targets.protein_grams} g\n"
+        f"Carbohydrates: ~{targets.carbohydrates_grams} g\n"
+        f"Fat: ~{targets.fat_grams} g\n"
+        f"Fiber: ~{targets.fiber_grams} g\n\n"
+        "Calculation uses Mifflin-St Jeor plus a broad activity estimate from steps and "
+        "weekly sessions (using the higher activity band); carbs are the remaining "
+        "calories after protein and fat. "
+        "Endurance targets are a baseline and do not account for heavy-day fueling.\n\n"
+        "These are approximate starting points, not medical advice. They are not intended "
+        "for people under 18, pregnancy or breastfeeding, or people managing a medical "
+        "condition or a history of disordered eating. Please consult a qualified clinician "
+        "or dietitian in those cases. Nothing changes until you confirm."
+    )
+    return message
+
+
+def _nutrition_goal_setup_reply_markup(setup_id: UUID) -> dict[str, object]:
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "Use these targets",
+                    "callback_data": f"nutrition_goals:confirm:{setup_id}",
+                },
+                {
+                    "text": "Cancel",
+                    "callback_data": f"nutrition_goals:cancel:{setup_id}",
+                },
+            ]
+        ]
+    }
+
+
+def _handle_nutrition_goal_setup_answer(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    setup_id: UUID,
+    text: str,
+    was_expired: bool,
+) -> None:
+    setup = session.scalar(
+        select(NutritionGoalSetup)
+        .where(
+            NutritionGoalSetup.id == setup_id,
+            NutritionGoalSetup.user_id == user_id,
+        )
+        .with_for_update()
+    )
+    if setup is None:
+        reply = (
+            "Nutrition-goal setup expired. No targets were changed; use /setgoals to restart."
+            if was_expired
+            else "Nutrition-goal setup is no longer active. Start again with /setgoals."
+        )
+    elif was_expired or _is_expired(setup.expires_at):
+        session.delete(setup)
+        reply = "Nutrition-goal setup expired. No targets were changed; use /setgoals to restart."
+    elif setup.step == "confirm":
+        reply = "Review the proposed targets and use the buttons, or send /cancelgoals."
+    else:
+        try:
+            answer = _parse_nutrition_goal_answer(setup.step, text)
+        except ValueError as error:
+            reply = f"{error} {NUTRITION_GOAL_PROMPTS[setup.step]}"
+        else:
+            answers = {**setup.answers, setup.step: answer}
+            current_step_index = NUTRITION_GOAL_STEPS.index(setup.step)
+            if current_step_index + 1 < len(NUTRITION_GOAL_STEPS):
+                setup.answers = answers
+                setup.step = NUTRITION_GOAL_STEPS[current_step_index + 1]
+                setup.expires_at = datetime.now(UTC) + NUTRITION_GOAL_SETUP_TTL
+                reply = NUTRITION_GOAL_PROMPTS[setup.step]
+            else:
+                try:
+                    inputs = NutritionGoalInputs.model_validate(answers)
+                    targets = calculate_nutrition_targets(inputs)
+                except ValueError as error:
+                    session.delete(setup)
+                    reply = (
+                        f"{error} No targets were changed. You can continue logging "
+                        "nutrition or consult a qualified professional."
+                    )
+                else:
+                    setup.step = "confirm"
+                    setup.answers = {
+                        "inputs": inputs.model_dump(mode="json"),
+                        "targets": targets.model_dump(mode="json"),
+                    }
+                    setup.expires_at = datetime.now(UTC) + NUTRITION_GOAL_SETUP_TTL
+                    _add_text_outbox(
+                        session,
+                        user_id,
+                        chat_id,
+                        _nutrition_goal_preview(targets),
+                        _nutrition_goal_setup_reply_markup(setup.id),
+                    )
+                    return
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
+def _cancel_nutrition_goal_setup(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+) -> None:
+    setup = session.scalar(
+        select(NutritionGoalSetup)
+        .where(NutritionGoalSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if setup is None:
+        reply = "There is no nutrition-goal setup to cancel. Saved targets are unchanged."
+    else:
+        session.delete(setup)
+        reply = "Nutrition-goal setup canceled. Saved targets are unchanged."
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
+def _clear_nutrition_goals(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+) -> None:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    goal = session.scalar(
+        select(NutritionGoal)
+        .where(NutritionGoal.user_id == user_id)
+        .with_for_update()
+    )
+    setup = session.scalar(
+        select(NutritionGoalSetup)
+        .where(NutritionGoalSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if goal is not None:
+        session.delete(goal)
+    if setup is not None:
+        session.delete(setup)
+    reply = (
+        "Nutrition targets and any in-progress setup were cleared."
+        if goal is not None or setup is not None
+        else "You have no saved nutrition targets."
+    )
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
+def _handle_nutrition_goal_callback(
+    session: Session,
+    user_id: UUID,
+    payload: dict[str, object],
+) -> None:
+    callback = _telegram_callback(payload)
+    if callback is None:
+        return
+    callback_query_id = callback.get("id")
+    data = callback.get("data")
+    if not isinstance(callback_query_id, str):
+        return
+    callback_message = callback.get("message")
+    chat = callback_message.get("chat") if isinstance(callback_message, dict) else None
+    is_private_chat = isinstance(chat, dict) and chat.get("type") == "private"
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    message_id = callback_message.get("message_id") if isinstance(callback_message, dict) else None
+    if isinstance(chat_id, bool) or not isinstance(chat_id, (int, str)):
+        chat_id = None
+    chat_id = str(chat_id) if chat_id is not None else None
+    if isinstance(message_id, bool) or not isinstance(message_id, int):
+        message_id = None
+
+    parts = data.split(":") if isinstance(data, str) else []
+    action = (
+        parts[1]
+        if len(parts) == 3 and parts[0] == "nutrition_goals"
+        else None
+    )
+    try:
+        setup_id = UUID(parts[2]) if len(parts) == 3 else None
+    except ValueError:
+        setup_id = None
+
+    feedback = "This nutrition-goal action is invalid."
+    if not is_private_chat:
+        feedback = "For privacy, nutrition-goal actions are only available in your private chat with RNR."
+    elif action in ("confirm", "cancel") and setup_id is not None:
+        setup = session.scalar(
+            select(NutritionGoalSetup)
+            .where(
+                NutritionGoalSetup.id == setup_id,
+                NutritionGoalSetup.user_id == user_id,
+            )
+            .with_for_update()
+        )
+        if setup is None:
+            feedback = "This nutrition-goal proposal expired or was already handled."
+        elif _is_expired(setup.expires_at):
+            session.delete(setup)
+            feedback = "This nutrition-goal proposal expired. Saved targets are unchanged."
+        elif setup.step != "confirm":
+            feedback = "This proposal is incomplete. Use /setgoals to restart."
+        elif action == "cancel":
+            session.delete(setup)
+            feedback = "Nutrition-goal proposal canceled. Saved targets are unchanged."
+        else:
+            try:
+                targets = NutritionTargets.model_validate(setup.answers["targets"])
+            except (KeyError, TypeError, ValueError):
+                session.delete(setup)
+                feedback = "This proposal is invalid. Saved targets are unchanged; use /setgoals to restart."
+            else:
+                goal = session.scalar(
+                    select(NutritionGoal)
+                    .where(NutritionGoal.user_id == user_id)
+                    .with_for_update()
+                )
+                if goal is None:
+                    goal = NutritionGoal(user_id=user_id, goal=targets.goal)
+                    session.add(goal)
+                goal.goal = targets.goal
+                goal.calories = targets.calories
+                goal.protein_grams = targets.protein_grams
+                goal.carbohydrates_grams = targets.carbohydrates_grams
+                goal.fat_grams = targets.fat_grams
+                goal.fiber_grams = targets.fiber_grams
+                session.delete(setup)
+                feedback = (
+                    "Nutrition targets saved. Use /nutrition to see today's logged progress. "
+                    "You can replace them anytime with /setgoals or clear them with /cleargoals."
+                )
+
+    session.add(
+        OutboxMessage(
+            user_id=user_id,
+            provider="telegram",
+            payload={
+                "action": "answer_callback_query",
+                "callback_query_id": callback_query_id,
+                "text": feedback,
+            },
+        )
+    )
+    if chat_id is not None and message_id is not None:
+        session.add(
+            OutboxMessage(
+                user_id=user_id,
+                provider="telegram",
+                payload={
+                    "action": "remove_inline_keyboard",
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                },
+            )
+        )
+
+
+def _nutrition_progress_line(
+    label: str,
+    values: list[int | float | None],
+    target: int,
+    unit: str,
+) -> str:
+    recorded = [value for value in values if value is not None]
+    missing_count = len(values) - len(recorded)
+    consumed = sum(recorded)
+    if missing_count:
+        return (
+            f"{label}: ~{consumed:g} / {target:g} {unit}; "
+            f"{missing_count} meal(s) missing an estimate, so progress is incomplete."
+        )
+    percentage = round(consumed / target * 100)
+    if consumed > target:
+        difference = consumed - target
+        return (
+            f"{label}: ~{consumed:g} / {target:g} {unit} ({percentage}%; "
+            f"~{difference:g} {unit} over target)."
+        )
+    remaining = target - consumed
+    return (
+        f"{label}: ~{consumed:g} / {target:g} {unit} ({percentage}%; "
+        f"~{remaining:g} {unit} remaining based on logged meals)."
+    )
+
+
 def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
     today = datetime.now(UTC).date()
     day_start = datetime(today.year, today.month, today.day, tzinfo=UTC)
@@ -741,12 +1277,9 @@ def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
             .order_by(NutritionLog.consumed_at, NutritionLog.created_at)
         )
     )
-    if not meals:
-        return (
-            "No meals recorded today (UTC). Send /meal followed by the food and "
-            "amount to log one."
-        )
-
+    goal = session.scalar(
+        select(NutritionGoal).where(NutritionGoal.user_id == user_id)
+    )
     totals = {
         "calories": _nutrition_total(
             [meal.calories for meal in meals], "kcal"
@@ -763,15 +1296,68 @@ def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
     lines = [
         "Today's nutrition (UTC; estimated)",
         f"Meals: {len(meals)}",
-        "Totals: "
-        f"calories {totals['calories']}, "
-        f"protein {totals['protein']}, "
-        f"carbohydrates {totals['carbohydrates']}, "
-        f"fat {totals['fat']}, "
-        f"fiber {totals['fiber']}",
-        "",
-        "Meals:",
     ]
+    if meals:
+        lines.append(
+            "Totals: "
+            f"calories {totals['calories']}, "
+            f"protein {totals['protein']}, "
+            f"carbohydrates {totals['carbohydrates']}, "
+            f"fat {totals['fat']}, "
+            f"fiber {totals['fiber']}"
+        )
+    else:
+        lines.append("No meals recorded yet today. Use /meal to log food.")
+
+    if goal is None:
+        lines.extend(
+            [
+                "",
+                "Targets not set. Use /setgoals for optional estimated targets.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                f"Daily targets and progress - {goal_label(goal.goal)}:",
+                "Progress is approximate and based only on meals logged here.",
+                _nutrition_progress_line(
+                    "Calories",
+                    [meal.calories for meal in meals],
+                    goal.calories,
+                    "kcal",
+                ),
+                _nutrition_progress_line(
+                    "Protein",
+                    [meal.protein_grams for meal in meals],
+                    goal.protein_grams,
+                    "g",
+                ),
+                _nutrition_progress_line(
+                    "Carbohydrates",
+                    [meal.carbohydrates_grams for meal in meals],
+                    goal.carbohydrates_grams,
+                    "g",
+                ),
+                _nutrition_progress_line(
+                    "Fat",
+                    [meal.fat_grams for meal in meals],
+                    goal.fat_grams,
+                    "g",
+                ),
+                _nutrition_progress_line(
+                    "Fiber",
+                    [meal.fiber_grams for meal in meals],
+                    goal.fiber_grams,
+                    "g",
+                ),
+                "Replace targets with /setgoals or remove them with /cleargoals.",
+            ]
+        )
+
+    if meals:
+        lines.extend(["", "Meals:"])
     shown = 0
     for meal in meals:
         logged_at = meal.consumed_at

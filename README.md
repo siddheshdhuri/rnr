@@ -25,6 +25,21 @@ ask for clarification; users can correct a pending preview with another `/meal`
 command. Nutrition drafts are separate from workout drafts and expire after 30
 minutes. Fiber is included in estimates. The private-chat `/nutrition` command
 shows today's meal list and estimated calorie, macro, and fiber totals in UTC.
+Optional `/setgoals` guides adults through age, equation sex marker, height,
+weight, weekly training sessions, average steps, and primary goal; it shows a
+proposal and saves nothing until the user confirms. The calculation uses
+Mifflin-St Jeor with a broad activity multiplier (the higher of the steps and
+training bands, 1.20-1.65), a 10% calorie reduction for fat loss, maintenance
+for recomp/endurance, or a 10% surplus for muscle gain. Protein is estimated at
+2.0 g/kg for fat loss and 1.8 g/kg otherwise; fat uses 25% of calories except
+30% for recomp, with carbohydrates filling the remaining calories. Fiber
+starting points are 35/30/30/25 g for fat loss/recomp/muscle gain/endurance.
+These are rough starting estimates, not medical advice; endurance heavy-day
+fueling is not modeled. Demographic answers are stored temporarily in the
+pending wizard and removed after confirmation, cancellation, or 24-hour
+expiration cleanup; saved goals contain only the selected goal and target
+amounts. `/cancelgoals` abandons setup without replacing saved targets, and
+`/cleargoals` removes saved targets.
 
 ### Local configuration
 
@@ -88,9 +103,9 @@ eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
 message but the response is lost, a retry can send a duplicate.
 
 Workout confirmation/edit drafts, nutrition confirmation drafts, fiber
-tracking, and live workout sessions require Alembic revisions
+tracking, live workout sessions, and nutrition goals require Alembic revisions
 `0003_workout_edit_drafts`, `0004_nutrition_drafts`, `0005_nutrition_fiber`,
-and `0006_live_workout_sessions`. Run
+`0006_live_workout_sessions`, and `0007_nutrition_goals`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 
