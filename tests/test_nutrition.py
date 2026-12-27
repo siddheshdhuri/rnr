@@ -1,8 +1,10 @@
 import json
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import SecretStr, ValidationError
@@ -23,8 +25,9 @@ from app.db.models import (
     NutritionDraft,
     NutritionLog,
     OutboxMessage,
+    UserProfile,
 )
-from app.worker import process_inbound_event
+from app.worker import _nutrition_day_bounds, process_inbound_event
 
 
 def _meal(
@@ -208,6 +211,28 @@ class NutritionWorkerTests(unittest.TestCase):
             )
             assert link is not None
             return link.user_id
+
+    def _save_meal(
+        self,
+        description: str = "2 eggs and toast",
+        *,
+        consumed_at: datetime | None = None,
+    ) -> UUID:
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            meal = NutritionLog(
+                user_id=user_id,
+                consumed_at=consumed_at or datetime.now(UTC) - timedelta(days=1),
+                description=description,
+                calories=350,
+                protein_grams=22,
+                carbohydrates_grams=30,
+                fat_grams=15,
+                fiber_grams=5,
+            )
+            session.add(meal)
+            session.flush()
+            return meal.id
 
     def _meal_payload(self, update_id: str, text: str) -> dict[str, object]:
         return {
@@ -449,6 +474,95 @@ class NutritionWorkerTests(unittest.TestCase):
         self.assertIn("oatmeal and berries", summary)
         self.assertIn("fiber not recorded", summary)
         self.assertNotIn("yesterday's dinner", summary)
+        self.assertIn("Today's nutrition (UTC; estimated)", summary)
+        self.assertIn("Using UTC by default", summary)
+
+    def test_timezone_command_sets_timezone_and_reports_current_setting(self) -> None:
+        self._send(
+            self._meal_payload("113", "/timezone America/Los_Angeles"),
+            "113",
+        )
+        with self.session_factory() as session:
+            profile = session.get(UserProfile, self._user_id())
+            self.assertIsNotNone(profile)
+            assert profile is not None
+            self.assertEqual(profile.timezone, "America/Los_Angeles")
+
+        self._send(self._meal_payload("114", "/timezone"), "114")
+        with self.session_factory() as session:
+            messages = list(session.scalars(select(OutboxMessage)).all())
+        self.assertIn("Timezone set to America/Los_Angeles", messages[-2].payload["text"])
+        self.assertIn("Your timezone is America/Los_Angeles", messages[-1].payload["text"])
+
+    def test_invalid_timezone_does_not_change_existing_setting(self) -> None:
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            profile = session.get(UserProfile, user_id)
+            assert profile is not None
+            profile.timezone = "Europe/London"
+
+        self._send(self._meal_payload("115", "/timezone Not/A_Timezone"), "115")
+        with self.session_factory() as session:
+            profile = session.get(UserProfile, user_id)
+            assert profile is not None
+            self.assertEqual(profile.timezone, "Europe/London")
+            messages = list(session.scalars(select(OutboxMessage)).all())
+        self.assertIn("current setting was not changed", messages[-1].payload["text"])
+
+    def test_nutrition_summary_uses_local_day_bounds_and_local_meal_times(self) -> None:
+        user_id = self._user_id()
+        timezone = ZoneInfo("America/Los_Angeles")
+        today = datetime.now(timezone).date()
+        day_start, day_end = _nutrition_day_bounds(today, timezone)
+        with self.session_factory() as session, session.begin():
+            profile = session.get(UserProfile, user_id)
+            assert profile is not None
+            profile.timezone = timezone.key
+            session.add_all(
+                [
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=day_start - timedelta(seconds=1),
+                        description="before local day",
+                        calories=500,
+                    ),
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=day_start + timedelta(minutes=30),
+                        description="local breakfast",
+                        calories=250,
+                    ),
+                    NutritionLog(
+                        user_id=user_id,
+                        consumed_at=day_end,
+                        description="next local day",
+                        calories=700,
+                    ),
+                ]
+            )
+
+        self._send(self._meal_payload("116", "/nutrition"), "116")
+        with self.session_factory() as session:
+            messages = list(session.scalars(select(OutboxMessage)).all())
+            summary = messages[-1].payload["text"]
+        self.assertIn("Today's nutrition (America/Los_Angeles; estimated)", summary)
+        self.assertIn("Meals: 1", summary)
+        self.assertIn("calories ~250 kcal", summary)
+        self.assertIn("00:30 - local breakfast", summary)
+        self.assertNotIn("before local day", summary)
+        self.assertNotIn("next local day", summary)
+
+    def test_local_day_bounds_account_for_daylight_saving_transitions(self) -> None:
+        timezone = ZoneInfo("America/Los_Angeles")
+        spring_start, spring_end = _nutrition_day_bounds(
+            date(2024, 3, 10), timezone
+        )
+        fall_start, fall_end = _nutrition_day_bounds(
+            date(2024, 11, 3), timezone
+        )
+
+        self.assertEqual(spring_end - spring_start, timedelta(hours=23))
+        self.assertEqual(fall_end - fall_start, timedelta(hours=25))
 
     def test_nutrition_command_is_private(self) -> None:
         self._send(
@@ -467,6 +581,261 @@ class NutritionWorkerTests(unittest.TestCase):
             "For privacy, view nutrition totals in a private chat with RNR.",
             messages[-1].payload["text"],
         )
+
+    def test_meals_command_lists_confirmed_meals_with_edit_and_delete_actions(self) -> None:
+        meal_id = self._save_meal()
+        self._send(self._meal_payload("117", "/meals"), "117")
+
+        with self.session_factory() as session:
+            message = next(
+                message
+                for message in reversed(list(session.scalars(select(OutboxMessage))))
+                if message.payload.get("action") == "send_message"
+                and "Recent confirmed meals:" in message.payload.get("text", "")
+            )
+        self.assertIn("2 eggs and toast", message.payload["text"])
+        buttons = message.payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(buttons[0][0]["callback_data"], f"nutrition:edit:{meal_id}")
+        self.assertEqual(buttons[0][1]["callback_data"], f"nutrition:delete:{meal_id}")
+
+        group_job = self._create_job(
+            {
+                "message": {
+                    "from": {"id": 456},
+                    "chat": {"id": -100, "type": "group"},
+                    "text": "/meals",
+                }
+            },
+            "118",
+        )
+        with patch("app.worker.send_message", return_value="group-meals"):
+            process_inbound_event(group_job)
+        with self.session_factory() as session:
+            group_reply = next(
+                message.payload["text"]
+                for message in reversed(list(session.scalars(select(OutboxMessage))))
+                if message.provider_message_id == "group-meals"
+            )
+        self.assertIn("view or manage saved meals in a private chat", group_reply)
+        self.assertNotIn("2 eggs and toast", group_reply)
+
+    def test_confirmed_meal_edit_requires_correction_and_confirmation(self) -> None:
+        consumed_at = datetime.now(UTC) - timedelta(days=2)
+        meal_id = self._save_meal(consumed_at=consumed_at)
+        edit_job = self._create_job(
+            self._callback_payload("edit-saved-meal", f"nutrition:edit:{meal_id}"),
+            "119",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="meal-edit-prompt"),
+        ):
+            process_inbound_event(edit_job)
+        answer_callback.assert_called_once_with(
+            "edit-saved-meal", "Edit started. Send a correction or cancel from the message."
+        )
+
+        with self.session_factory() as session:
+            draft = session.scalar(select(NutritionDraft))
+            assert draft is not None
+            self.assertEqual(draft.target_log_id, meal_id)
+            original = session.get(NutritionLog, meal_id)
+            assert original is not None
+            self.assertEqual(original.calories, 350)
+
+        corrected = _meal("3 eggs and toast", 420, 30)
+        correction_job = self._create_job(
+            self._meal_payload("120", "/meal actually 3 eggs"), "120"
+        )
+        with (
+            patch("app.worker.correct_nutrition", return_value=corrected),
+            patch("app.worker.send_message", return_value="meal-edit-preview"),
+        ):
+            process_inbound_event(correction_job)
+
+        with self.session_factory() as session:
+            draft = session.scalar(select(NutritionDraft))
+            assert draft is not None
+            updated_draft_id = draft.id
+            self.assertEqual(draft.target_log_id, meal_id)
+            self.assertEqual(draft.calories, 420)
+            original = session.get(NutritionLog, meal_id)
+            assert original is not None
+            self.assertEqual(original.calories, 350)
+
+        confirm_job = self._create_job(
+            self._callback_payload(
+                "confirm-saved-meal-edit",
+                f"nutrition:confirm:{updated_draft_id}",
+            ),
+            "121",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(confirm_job)
+        answer_callback.assert_called_once_with(
+            "confirm-saved-meal-edit", "Saved meal updated."
+        )
+
+        with self.session_factory() as session:
+            updated = session.get(NutritionLog, meal_id)
+            assert updated is not None
+            self.assertEqual(updated.description, "3 eggs and toast")
+            self.assertEqual(updated.calories, 420)
+            self.assertEqual(updated.protein_grams, 30)
+            self.assertEqual(updated.consumed_at, consumed_at.replace(tzinfo=None))
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 1)
+            self.assertIsNone(session.scalar(select(NutritionDraft)))
+
+    def test_expired_confirmed_meal_edit_does_not_create_a_new_log(self) -> None:
+        meal_id = self._save_meal()
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            session.add(
+                NutritionDraft(
+                    user_id=user_id,
+                    target_log_id=meal_id,
+                    description="2 eggs and toast",
+                    calories=350,
+                    protein_grams=22,
+                    carbohydrates_grams=30,
+                    fat_grams=15,
+                    fiber_grams=5,
+                    created_at=datetime.now(UTC) - timedelta(hours=1),
+                    expires_at=datetime.now(UTC) - timedelta(minutes=1),
+                )
+            )
+
+        correction_job = self._create_job(
+            self._meal_payload("127", "/meal actually 3 eggs"), "127"
+        )
+        with (
+            patch("app.worker.correct_nutrition") as correct,
+            patch("app.worker.extract_nutrition") as extract,
+            patch("app.worker.send_message", return_value="expired-edit-response"),
+        ):
+            process_inbound_event(correction_job)
+        correct.assert_not_called()
+        extract.assert_not_called()
+        with self.session_factory() as session:
+            saved = session.get(NutritionLog, meal_id)
+            assert saved is not None
+            self.assertEqual(saved.calories, 350)
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 1)
+            self.assertIsNone(session.scalar(select(NutritionDraft)))
+            messages = list(session.scalars(select(OutboxMessage)))
+        self.assertIn("saved meal is unchanged", messages[-1].payload["text"])
+
+    def test_canceling_confirmed_meal_edit_preserves_saved_log(self) -> None:
+        meal_id = self._save_meal()
+        edit_job = self._create_job(
+            self._callback_payload("edit-to-cancel", f"nutrition:edit:{meal_id}"),
+            "122",
+        )
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="cancel-meal-edit"),
+        ):
+            process_inbound_event(edit_job)
+        with self.session_factory() as session:
+            draft = session.scalar(select(NutritionDraft))
+            assert draft is not None
+            draft_id = draft.id
+
+        cancel_job = self._create_job(
+            self._callback_payload("cancel-saved-meal-edit", f"nutrition:cancel:{draft_id}"),
+            "123",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(cancel_job)
+        answer_callback.assert_called_once_with(
+            "cancel-saved-meal-edit",
+            "Meal edit canceled. The saved meal is unchanged.",
+        )
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(NutritionLog, meal_id))
+            self.assertIsNone(session.scalar(select(NutritionDraft)))
+
+    def test_confirmed_meal_delete_requires_confirmation_and_can_be_canceled(self) -> None:
+        meal_id = self._save_meal("lunch")
+        delete_request = self._create_job(
+            self._callback_payload("request-meal-delete", f"nutrition:delete:{meal_id}"),
+            "124",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="meal-delete-prompt"),
+        ):
+            process_inbound_event(delete_request)
+        answer_callback.assert_called_once_with(
+            "request-meal-delete", "Please confirm deletion in the chat."
+        )
+        with self.session_factory() as session:
+            prompt = next(
+                message
+                for message in reversed(list(session.scalars(select(OutboxMessage))))
+                if message.provider_message_id == "meal-delete-prompt"
+            )
+        self.assertIn("nutrition:delete_confirm:", str(prompt.payload["reply_markup"]))
+        self.assertIn("nutrition:delete_cancel:", str(prompt.payload["reply_markup"]))
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(NutritionLog, meal_id))
+
+        cancel_delete = self._create_job(
+            self._callback_payload(
+                "cancel-meal-delete",
+                f"nutrition:delete_cancel:{meal_id}",
+            ),
+            "125",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(cancel_delete)
+        answer_callback.assert_called_once_with(
+            "cancel-meal-delete", "Deletion canceled. The meal is unchanged."
+        )
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(NutritionLog, meal_id))
+
+        edit_saved = self._create_job(
+            self._callback_payload("edit-before-delete", f"nutrition:edit:{meal_id}"),
+            "128",
+        )
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="meal-edit-before-delete"),
+        ):
+            process_inbound_event(edit_saved)
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.scalar(select(NutritionDraft)))
+
+        confirm_delete = self._create_job(
+            self._callback_payload(
+                "confirm-meal-delete",
+                f"nutrition:delete_confirm:{meal_id}",
+            ),
+            "126",
+        )
+        with (
+            patch("app.worker.answer_callback_query") as answer_callback,
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(confirm_delete)
+        answer_callback.assert_called_once_with("confirm-meal-delete", "Meal deleted.")
+        with self.session_factory() as session:
+            self.assertIsNone(session.get(NutritionLog, meal_id))
+            self.assertIsNone(session.scalar(select(NutritionDraft)))
 
 
 if __name__ == "__main__":

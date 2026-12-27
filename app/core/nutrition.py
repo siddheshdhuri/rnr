@@ -43,7 +43,12 @@ class NutritionExtraction(BaseModel):
         return self
 
 
-def nutrition_preview(extraction: NutritionExtraction, *, updated: bool = False) -> str:
+def nutrition_preview(
+    extraction: NutritionExtraction,
+    *,
+    updated: bool = False,
+    editing_saved: bool = False,
+) -> str:
     if extraction.status != "meal":
         raise ValueError("Only a meal extraction can be previewed")
     assert extraction.calories is not None
@@ -56,6 +61,11 @@ def nutrition_preview(extraction: NutritionExtraction, *, updated: bool = False)
         else "not recorded"
     )
     heading = "Updated meal estimate" if updated else "Meal estimate"
+    confirmation_note = (
+        "Your saved meal stays unchanged until you confirm this update."
+        if editing_saved
+        else "Nothing is saved until you confirm."
+    )
     return (
         f"{heading} (approximate):\n"
         f"{extraction.description}\n"
@@ -65,6 +75,6 @@ def nutrition_preview(extraction: NutritionExtraction, *, updated: bool = False)
         f"Fat: ~{extraction.fat_grams:g} g\n\n"
         f"Fiber: {fiber}\n\n"
         "These are estimates, not exact measurements. "
-        "Nothing is saved until you confirm. "
+        f"{confirmation_note} "
         "Send /meal followed by a correction to update this preview."
     )

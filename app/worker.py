@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 import math
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 from redis.exceptions import RedisError
@@ -69,6 +70,7 @@ WORKOUT_DRAFT_TTL = timedelta(minutes=30)
 ACTIVE_WORKOUT_TTL = timedelta(hours=8)
 NUTRITION_GOAL_SETUP_TTL = timedelta(hours=24)
 RECENT_WORKOUT_LIMIT = 5
+RECENT_NUTRITION_LIMIT = 10
 WORKOUT_HISTORY_MESSAGE_LIMIT = 3500
 SUMMARY_MESSAGE_LIMIT = 3500
 NUTRITION_GOAL_STEPS = (
@@ -121,7 +123,9 @@ def _telegram_message_reply(text: str | None) -> str:
             "Use /workouts to view, edit, or delete recent sessions, or /summary "
             "for your weekly activity. "
             "Use /meal to log food, /nutrition to see today's intake, and "
-            "/setgoals to propose optional daily targets."
+            "/meals to browse or manage saved meals, and "
+            "/setgoals to propose optional daily targets. "
+            "Use /timezone Europe/London to set your local timezone."
         )
     return (
         "Log a full strength workout in one message, or use /startworkout to log "
@@ -130,7 +134,9 @@ def _telegram_message_reply(text: str | None) -> str:
         "Cancel buttons; nothing is saved before confirmation. "
         "Corrections to a pending preview replace it with an updated preview. "
         "Use /meal to log food, /nutrition to see today's intake, and "
+        "/meals to browse or manage saved meals, and "
         "/setgoals to propose optional daily targets. "
+        "Use /timezone Europe/London to set your local timezone. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity."
     )
@@ -215,6 +221,7 @@ def process_inbound_event(job_id: str) -> None:
     nutrition_extraction_failed = False
     nutrition_correction_id: UUID | None = None
     current_nutrition: NutritionExtraction | None = None
+    nutrition_correction_expired = False
     nutrition_goal_setup_target: tuple[UUID, bool] | None = None
     if (
         _telegram_callback(payload) is None
@@ -239,16 +246,21 @@ def process_inbound_event(job_id: str) -> None:
         with session_factory() as session:
             correction_target = _pending_nutrition_correction(session, payload)
         if correction_target is not None:
-            nutrition_correction_id, current_nutrition = correction_target
-        try:
-            if current_nutrition is not None:
-                nutrition_extraction = correct_nutrition(
-                    meal_description, current_nutrition
-                )
-            else:
-                nutrition_extraction = extract_nutrition(meal_description)
-        except NutritionExtractionError:
-            nutrition_extraction_failed = True
+            (
+                nutrition_correction_id,
+                current_nutrition,
+                nutrition_correction_expired,
+            ) = correction_target
+        if not nutrition_correction_expired:
+            try:
+                if current_nutrition is not None:
+                    nutrition_extraction = correct_nutrition(
+                        meal_description, current_nutrition
+                    )
+                else:
+                    nutrition_extraction = extract_nutrition(meal_description)
+            except NutritionExtractionError:
+                nutrition_extraction_failed = True
     elif (
         _telegram_callback(payload) is None
         and _message_is_private(payload)
@@ -476,6 +488,72 @@ def process_inbound_event(job_id: str) -> None:
                                     chat_id,
                                     _nutrition_summary_reply(session, user_id),
                                 )
+                            elif command == "/meals" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, view or manage saved meals in a private chat with RNR.",
+                                )
+                            elif command == "/meals":
+                                reply, reply_markup = _recent_meals_reply(
+                                    session, user_id
+                                )
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    reply,
+                                    reply_markup,
+                                )
+                            elif command == "/timezone" and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session,
+                                    user_id,
+                                    chat_id,
+                                    "For privacy, manage your timezone in a private chat with RNR.",
+                                )
+                            elif command == "/timezone":
+                                requested_timezone = _command_arguments(text or "")
+                                profile = session.get(UserProfile, user_id)
+                                if not requested_timezone:
+                                    current_timezone = (
+                                        profile.timezone
+                                        if profile is not None and profile.timezone
+                                        else "UTC (default)"
+                                    )
+                                    reply = (
+                                        f"Your timezone is {current_timezone}. "
+                                        "Set it with /timezone Europe/London, using an "
+                                        "IANA timezone name."
+                                    )
+                                else:
+                                    try:
+                                        validated_timezone = ZoneInfo(requested_timezone)
+                                    except (ZoneInfoNotFoundError, ValueError):
+                                        reply = (
+                                            "I couldn't recognize that timezone. "
+                                            "Use an IANA name such as "
+                                            "/timezone Europe/London or /timezone UTC. "
+                                            "Your current setting was not changed."
+                                        )
+                                    else:
+                                        if profile is None:
+                                            reply = (
+                                                "I couldn't find your profile, so your "
+                                                "timezone was not changed. Please try again."
+                                            )
+                                        else:
+                                            profile.timezone = validated_timezone.key
+                                            reply = (
+                                                f"Timezone set to {validated_timezone.key}. "
+                                                "Use /nutrition to see today's local totals."
+                                            )
+                                _add_text_outbox(session, user_id, chat_id, reply)
                             elif command == "/meal" and not _message_is_private(
                                 event.payload
                             ):
@@ -512,22 +590,21 @@ def process_inbound_event(job_id: str) -> None:
                                             "I couldn't estimate that meal right now. "
                                             "Please try again.",
                                         )
+                                elif nutrition_correction_id is not None:
+                                    _handle_nutrition_correction(
+                                        session,
+                                        user_id,
+                                        chat_id,
+                                        nutrition_correction_id,
+                                        nutrition_extraction,
+                                    )
                                 elif nutrition_extraction is not None:
-                                    if nutrition_correction_id is not None:
-                                        _handle_nutrition_correction(
-                                            session,
-                                            user_id,
-                                            chat_id,
-                                            nutrition_correction_id,
-                                            nutrition_extraction,
-                                        )
-                                    else:
-                                        _handle_nutrition_message(
-                                            session,
-                                            user_id,
-                                            chat_id,
-                                            nutrition_extraction,
-                                        )
+                                    _handle_nutrition_message(
+                                        session,
+                                        user_id,
+                                        chat_id,
+                                        nutrition_extraction,
+                                    )
                             else:
                                 reply = (
                                     _telegram_message_reply(text)
@@ -1263,9 +1340,12 @@ def _nutrition_progress_line(
 
 
 def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
-    today = datetime.now(UTC).date()
-    day_start = datetime(today.year, today.month, today.day, tzinfo=UTC)
-    day_end = day_start + timedelta(days=1)
+    user_timezone, timezone_configured, invalid_timezone = _user_timezone(
+        session, user_id
+    )
+    today = datetime.now(user_timezone).date()
+    day_start, day_end = _nutrition_day_bounds(today, user_timezone)
+
     meals = list(
         session.scalars(
             select(NutritionLog)
@@ -1294,9 +1374,13 @@ def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
         "fiber": _nutrition_total([meal.fiber_grams for meal in meals], "g"),
     }
     lines = [
-        "Today's nutrition (UTC; estimated)",
+        f"Today's nutrition ({user_timezone.key}; estimated)",
         f"Meals: {len(meals)}",
     ]
+    if invalid_timezone:
+        lines.append("Your saved timezone is invalid; using UTC. Update it with /timezone.")
+    elif not timezone_configured:
+        lines.append("Using UTC by default. Set your local timezone with /timezone.")
     if meals:
         lines.append(
             "Totals: "
@@ -1363,8 +1447,8 @@ def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
         logged_at = meal.consumed_at
         if logged_at is not None and logged_at.tzinfo is None:
             logged_at = logged_at.replace(tzinfo=UTC)
-        elif logged_at is not None:
-            logged_at = logged_at.astimezone(UTC)
+        if logged_at is not None:
+            logged_at = logged_at.astimezone(user_timezone)
         time_text = logged_at.strftime("%H:%M") if logged_at is not None else "time unknown"
         description = meal.description or "Meal details unavailable"
         line = (
@@ -1383,6 +1467,86 @@ def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
     if shown < len(meals):
         lines.append(f"{len(meals) - shown} meal(s) omitted to fit this message.")
     return "\n".join(lines)
+
+
+def _user_timezone(
+    session: Session, user_id: UUID
+) -> tuple[ZoneInfo, bool, bool]:
+    profile = session.get(UserProfile, user_id)
+    configured_timezone = profile.timezone if profile is not None else None
+    timezone_name = configured_timezone or "UTC"
+    try:
+        user_timezone = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        logger.warning("Ignoring invalid saved timezone; using UTC")
+        return ZoneInfo("UTC"), False, True
+    return user_timezone, configured_timezone is not None, False
+
+
+def _nutrition_day_bounds(today: date, timezone: ZoneInfo) -> tuple[datetime, datetime]:
+    local_start = datetime.combine(today, datetime.min.time(), tzinfo=timezone)
+    local_end = datetime.combine(
+        today + timedelta(days=1), datetime.min.time(), tzinfo=timezone
+    )
+    return local_start.astimezone(UTC), local_end.astimezone(UTC)
+
+
+def _recent_meals_reply(
+    session: Session, user_id: UUID
+) -> tuple[str, dict[str, object] | None]:
+    meals = list(
+        session.scalars(
+            select(NutritionLog)
+            .where(NutritionLog.user_id == user_id)
+            .order_by(
+                func.coalesce(NutritionLog.consumed_at, NutritionLog.created_at).desc()
+            )
+            .limit(RECENT_NUTRITION_LIMIT)
+        )
+    )
+    if not meals:
+        return "No confirmed meals saved yet. Use /meal to log and confirm a meal.", None
+
+    user_timezone, _, _ = _user_timezone(session, user_id)
+    lines = ["Recent confirmed meals:"]
+    displayed_meals: list[NutritionLog] = []
+    for index, meal in enumerate(meals, start=1):
+        logged_at = meal.consumed_at or meal.created_at
+        if logged_at.tzinfo is None:
+            logged_at = logged_at.replace(tzinfo=UTC)
+        logged_at = logged_at.astimezone(user_timezone)
+        block = (
+            f"Meal {index} - {logged_at:%Y-%m-%d %H:%M} ({user_timezone.key})\n"
+            f"{meal.description or 'Meal details unavailable'}\n"
+            f"{_nutrition_amount(meal.calories, 'kcal')}; "
+            f"P {_nutrition_amount(meal.protein_grams, 'g')}; "
+            f"C {_nutrition_amount(meal.carbohydrates_grams, 'g')}; "
+            f"F {_nutrition_amount(meal.fat_grams, 'g')}; "
+            f"fiber {_nutrition_amount(meal.fiber_grams, 'g')}"
+        )
+        if len("\n\n".join([*lines, block])) + 100 > WORKOUT_HISTORY_MESSAGE_LIMIT:
+            break
+        lines.extend(["", block])
+        displayed_meals.append(meal)
+    if len(displayed_meals) < len(meals):
+        lines.extend(
+            ["", f"{len(meals) - len(displayed_meals)} older meal(s) omitted to fit this message."]
+        )
+    return "\n".join(lines), {
+        "inline_keyboard": [
+            [
+                {
+                    "text": f"Edit #{index}",
+                    "callback_data": f"nutrition:edit:{meal.id}",
+                },
+                {
+                    "text": f"Delete #{index}",
+                    "callback_data": f"nutrition:delete:{meal.id}",
+                },
+            ]
+            for index, meal in enumerate(displayed_meals, start=1)
+        ]
+    }
 
 
 def _nutrition_amount(value: float | int | None, unit: str) -> str:
@@ -1541,7 +1705,6 @@ def _start_active_workout(
             "You have a workout waiting for confirmation. Confirm or cancel it before starting another.",
         )
         return
-
     active = session.scalar(
         select(ActiveWorkoutSession)
         .where(ActiveWorkoutSession.user_id == user_id)
@@ -1782,12 +1945,14 @@ def _workout_reply_markup(draft_id: UUID) -> dict[str, object]:
     }
 
 
-def _nutrition_reply_markup(draft_id: UUID) -> dict[str, object]:
+def _nutrition_reply_markup(
+    draft_id: UUID, *, editing_saved: bool = False
+) -> dict[str, object]:
     return {
         "inline_keyboard": [
             [
                 {
-                    "text": "Confirm & save",
+                    "text": "Confirm update" if editing_saved else "Confirm & save",
                     "callback_data": f"nutrition:confirm:{draft_id}",
                 },
                 {
@@ -1815,7 +1980,7 @@ def _nutrition_extraction(draft: NutritionDraft) -> NutritionExtraction:
 
 def _pending_nutrition_correction(
     session: Session, payload: dict[str, object]
-) -> tuple[UUID, NutritionExtraction] | None:
+) -> tuple[UUID, NutritionExtraction, bool] | None:
     identity = _telegram_identity(payload)
     if identity is None:
         return None
@@ -1834,9 +1999,153 @@ def _pending_nutrition_correction(
     draft = session.scalar(
         select(NutritionDraft).where(NutritionDraft.user_id == link.user_id)
     )
-    if draft is None or _is_expired(draft.expires_at):
+    if draft is None:
         return None
-    return draft.id, _nutrition_extraction(draft)
+    return draft.id, _nutrition_extraction(draft), _is_expired(draft.expires_at)
+
+
+def _start_nutrition_edit(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    log_id: UUID,
+) -> str:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    pending_draft = session.scalar(
+        select(NutritionDraft)
+        .where(NutritionDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if pending_draft is not None and _is_expired(pending_draft.expires_at):
+        session.delete(pending_draft)
+        session.flush()
+        pending_draft = None
+    if pending_draft is not None:
+        return "Finish or cancel your pending meal estimate before editing a saved meal."
+
+    log = session.scalar(
+        select(NutritionLog)
+        .where(NutritionLog.id == log_id, NutritionLog.user_id == user_id)
+        .with_for_update()
+    )
+    if log is None:
+        return "That meal is no longer available."
+    try:
+        current_meal = NutritionExtraction.model_validate(
+            {
+                "status": "meal",
+                "description": log.description,
+                "calories": log.calories,
+                "protein_grams": log.protein_grams,
+                "carbohydrates_grams": log.carbohydrates_grams,
+                "fat_grams": log.fat_grams,
+                "fiber_grams": log.fiber_grams,
+            }
+        )
+    except ValidationError:
+        return "This saved meal is missing estimates needed for a safe edit; it is unchanged."
+
+    draft = NutritionDraft(
+        user_id=user_id,
+        target_log_id=log.id,
+        description=current_meal.description,
+        calories=current_meal.calories,
+        protein_grams=current_meal.protein_grams,
+        carbohydrates_grams=current_meal.carbohydrates_grams,
+        fat_grams=current_meal.fat_grams,
+        fiber_grams=current_meal.fiber_grams,
+        expires_at=datetime.now(UTC) + WORKOUT_DRAFT_TTL,
+    )
+    session.add(draft)
+    session.flush()
+    _add_text_outbox(
+        session,
+        user_id,
+        chat_id,
+        f"Editing saved meal: {current_meal.description} "
+        f"(about {current_meal.calories} kcal). Send /meal followed by a correction. "
+        "The saved meal stays unchanged until you confirm the updated estimate.",
+        {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "Cancel edit",
+                        "callback_data": f"nutrition:cancel:{draft.id}",
+                    }
+                ]
+            ]
+        },
+    )
+    return "Edit started. Send a correction or cancel from the message."
+
+
+def _request_nutrition_delete(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    log_id: UUID,
+) -> str:
+    log = session.scalar(
+        select(NutritionLog).where(
+            NutritionLog.id == log_id,
+            NutritionLog.user_id == user_id,
+        )
+    )
+    if log is None:
+        return "That meal is no longer available."
+    description = log.description or "Meal details unavailable"
+    _add_text_outbox(
+        session,
+        user_id,
+        chat_id,
+        f"Delete this meal: {description}? This cannot be undone.",
+        {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "Delete permanently",
+                        "callback_data": f"nutrition:delete_confirm:{log.id}",
+                    },
+                    {
+                        "text": "Keep meal",
+                        "callback_data": f"nutrition:delete_cancel:{log.id}",
+                    },
+                ]
+            ]
+        },
+    )
+    return "Please confirm deletion in the chat."
+
+
+def _delete_nutrition_log(
+    session: Session,
+    user_id: UUID,
+    log_id: UUID,
+) -> str:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    edit_draft = session.scalar(
+        select(NutritionDraft)
+        .where(
+            NutritionDraft.user_id == user_id,
+            NutritionDraft.target_log_id == log_id,
+        )
+        .with_for_update()
+    )
+    log = session.scalar(
+        select(NutritionLog)
+        .where(NutritionLog.id == log_id, NutritionLog.user_id == user_id)
+        .with_for_update()
+    )
+    if log is None:
+        return "That meal is no longer available."
+    if edit_draft is not None:
+        session.delete(edit_draft)
+    session.delete(log)
+    return "Meal deleted."
 
 
 def _handle_nutrition_message(
@@ -1926,16 +2235,38 @@ def _handle_nutrition_correction(
     if draft is None:
         reply = "That meal estimate is no longer active. Send /meal again to start a new draft."
     elif _is_expired(draft.expires_at):
+        editing_saved = draft.target_log_id is not None
         session.delete(draft)
-        reply = "That meal estimate expired. Nothing was changed or saved."
+        reply = (
+            "That meal edit expired. The saved meal is unchanged."
+            if editing_saved
+            else "That meal estimate expired. Nothing was changed or saved."
+        )
     elif extraction is None:
-        reply = "I couldn't process that correction right now. Your estimate is unchanged; please try again."
+        reply = (
+            "I couldn't process that correction right now. "
+            "The saved meal is unchanged; please try again."
+            if draft.target_log_id is not None
+            else "I couldn't process that correction right now. "
+            "Your estimate is unchanged; please try again."
+        )
     elif extraction.status == "not_meal":
-        reply = "I couldn't identify a meal correction. Your estimate is unchanged; send a correction or use its buttons."
+        reply = (
+            "I couldn't identify a meal correction. The saved meal is unchanged; "
+            "send a correction or cancel the edit."
+            if draft.target_log_id is not None
+            else "I couldn't identify a meal correction. Your estimate is unchanged; "
+            "send a correction or use its buttons."
+        )
     elif extraction.status == "needs_clarification":
         reply = (
-            "I couldn't confidently apply that correction. Your estimate is unchanged. "
-            "Please clarify the food or portion."
+            "I couldn't confidently apply that correction. "
+            + (
+                "The saved meal is unchanged. "
+                if draft.target_log_id is not None
+                else "Your estimate is unchanged. "
+            )
+            + "Please clarify the food or portion."
         )
     else:
         assert extraction.description is not None
@@ -1947,6 +2278,7 @@ def _handle_nutrition_correction(
         updated_draft = NutritionDraft(
             id=uuid4(),
             user_id=user_id,
+            target_log_id=draft.target_log_id,
             description=extraction.description,
             calories=extraction.calories,
             protein_grams=extraction.protein_grams,
@@ -1964,8 +2296,15 @@ def _handle_nutrition_correction(
             session,
             user_id,
             chat_id,
-            nutrition_preview(extraction, updated=True),
-            _nutrition_reply_markup(updated_draft.id),
+            nutrition_preview(
+                extraction,
+                updated=True,
+                editing_saved=updated_draft.target_log_id is not None,
+            ),
+            _nutrition_reply_markup(
+                updated_draft.id,
+                editing_saved=updated_draft.target_log_id is not None,
+            ),
         )
         return
     _add_text_outbox(session, user_id, chat_id, reply)
@@ -2014,11 +2353,42 @@ def _handle_nutrition_callback(
         if draft is None:
             feedback = "This meal estimate expired or was already handled."
         elif _is_expired(draft.expires_at):
+            editing_saved = draft.target_log_id is not None
             session.delete(draft)
-            feedback = "This meal estimate expired. Nothing was saved."
+            feedback = (
+                "This meal edit expired. The saved meal is unchanged."
+                if editing_saved
+                else "This meal estimate expired. Nothing was saved."
+            )
         elif action == "cancel":
+            editing_saved = draft.target_log_id is not None
             session.delete(draft)
-            feedback = "Meal canceled. Nothing was saved."
+            feedback = (
+                "Meal edit canceled. The saved meal is unchanged."
+                if editing_saved
+                else "Meal canceled. Nothing was saved."
+            )
+        elif draft.target_log_id is not None:
+            log = session.scalar(
+                select(NutritionLog)
+                .where(
+                    NutritionLog.id == draft.target_log_id,
+                    NutritionLog.user_id == user_id,
+                )
+                .with_for_update()
+            )
+            if log is None:
+                session.delete(draft)
+                feedback = "The saved meal no longer exists; nothing was changed."
+            else:
+                log.description = draft.description
+                log.calories = draft.calories
+                log.protein_grams = draft.protein_grams
+                log.carbohydrates_grams = draft.carbohydrates_grams
+                log.fat_grams = draft.fat_grams
+                log.fiber_grams = draft.fiber_grams
+                session.delete(draft)
+                feedback = "Saved meal updated."
         else:
             session.add(
                 NutritionLog(
@@ -2034,6 +2404,24 @@ def _handle_nutrition_callback(
             )
             session.delete(draft)
             feedback = "Meal saved with approximate nutrition estimates."
+    elif action == "edit" and target_id is not None and chat_id is not None:
+        feedback = _start_nutrition_edit(session, user_id, chat_id, target_id)
+    elif action == "delete" and target_id is not None and chat_id is not None:
+        feedback = _request_nutrition_delete(session, user_id, chat_id, target_id)
+    elif action == "delete_confirm" and target_id is not None:
+        feedback = _delete_nutrition_log(session, user_id, target_id)
+    elif action == "delete_cancel" and target_id is not None:
+        log = session.scalar(
+            select(NutritionLog).where(
+                NutritionLog.id == target_id,
+                NutritionLog.user_id == user_id,
+            )
+        )
+        feedback = (
+            "Deletion canceled. The meal is unchanged."
+            if log is not None
+            else "That meal is no longer available."
+        )
 
     session.add(
         OutboxMessage(

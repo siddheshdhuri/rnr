@@ -96,6 +96,9 @@ class NutritionDraft(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    target_log_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("nutrition_logs.id", ondelete="CASCADE"), index=True
+    )
     description: Mapped[str] = mapped_column(String(1000))
     calories: Mapped[int] = mapped_column(Integer)
     protein_grams: Mapped[float]

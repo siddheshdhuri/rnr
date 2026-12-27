@@ -24,7 +24,16 @@ adapter, then presents a Confirm/Cancel preview before saving. Ambiguous portion
 ask for clarification; users can correct a pending preview with another `/meal`
 command. Nutrition drafts are separate from workout drafts and expire after 30
 minutes. Fiber is included in estimates. The private-chat `/nutrition` command
-shows today's meal list and estimated calorie, macro, and fiber totals in UTC.
+shows the user's local calendar day's meal list and estimated calorie, macro,
+and fiber totals. Users can set an IANA timezone in a private chat with
+`/timezone Europe/London`; `/timezone` reports the current setting. Users who
+have not set one use UTC by default. Local day boundaries are converted to UTC
+for database queries, including daylight-saving transitions, and meal times are
+shown in the configured timezone.
+The private-chat `/meals` command lists the 10 most recent confirmed meals
+with Edit and Delete actions. Editing creates a temporary estimate preview and
+does not change the saved meal until confirmation; the original logged time is
+preserved. Deleting requires a second confirmation.
 Optional `/setgoals` guides adults through age, equation sex marker, height,
 weight, weekly training sessions, average steps, and primary goal; it shows a
 proposal and saves nothing until the user confirms. The calculation uses
@@ -105,7 +114,8 @@ message but the response is lost, a retry can send a duplicate.
 Workout confirmation/edit drafts, nutrition confirmation drafts, fiber
 tracking, live workout sessions, and nutrition goals require Alembic revisions
 `0003_workout_edit_drafts`, `0004_nutrition_drafts`, `0005_nutrition_fiber`,
-`0006_live_workout_sessions`, and `0007_nutrition_goals`. Run
+`0006_live_workout_sessions`, `0007_nutrition_goals`, and
+`0008_nutrition_log_edits`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 
