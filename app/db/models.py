@@ -136,6 +136,39 @@ class NutritionLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ReusableMeal(Base):
+    __tablename__ = "reusable_meals"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name_key", name="uq_reusable_meals_user_name"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    name: Mapped[str] = mapped_column(String(60))
+    name_key: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(String(1000))
+    calories: Mapped[int] = mapped_column(Integer)
+    protein_grams: Mapped[float]
+    carbohydrates_grams: Mapped[float]
+    fat_grams: Mapped[float]
+    fiber_grams: Mapped[float | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ReusableMealSetup(Base):
+    __tablename__ = "reusable_meal_setups"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_reusable_meal_setups_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    nutrition_log_id: Mapped[UUID] = mapped_column(
+        ForeignKey("nutrition_logs.id", ondelete="CASCADE")
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class NutritionGoal(Base):
     __tablename__ = "nutrition_goals"
     __table_args__ = (

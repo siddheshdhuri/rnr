@@ -57,6 +57,8 @@ from app.db.models import (
     NutritionLog,
     NutritionPhotoSetup,
     OutboxMessage,
+    ReusableMeal,
+    ReusableMealSetup,
     UserProfile,
     WorkoutDraft,
     WorkoutSession,
@@ -131,6 +133,7 @@ def _telegram_message_reply(text: str | None) -> str:
             "Use /meal to log food, /nutrition to see today's intake, and "
             "/meals to browse or manage saved meals, and "
             "/nutritionweek for a weekly nutrition summary. Use "
+            "/nutritiontrends to compare weeks, and /reusable to reuse meals. "
             "/setgoals to propose optional daily targets. "
             "Send a meal photo in private for analysis by DigitalOcean, then "
             "clarify portions with /photo before confirming. "
@@ -145,6 +148,7 @@ def _telegram_message_reply(text: str | None) -> str:
         "Use /meal to log food, /nutrition to see today's intake, and "
         "/meals to browse or manage saved meals, and "
         "/nutritionweek for a weekly nutrition summary. Use "
+        "/nutritiontrends to compare weeks, and /reusable to reuse meals. "
         "/setgoals to propose optional daily targets. "
         "Send a meal photo in private for analysis by DigitalOcean, then "
         "clarify portions with /photo before confirming. "
@@ -388,6 +392,11 @@ def process_inbound_event(job_id: str) -> None:
             session.execute(
                 delete(NutritionPhotoSetup).where(
                     NutritionPhotoSetup.expires_at <= datetime.now(UTC)
+                )
+            )
+            session.execute(
+                delete(ReusableMealSetup).where(
+                    ReusableMealSetup.expires_at <= datetime.now(UTC)
                 )
             )
             job = session.get(AgentJob, UUID(job_id))
@@ -644,6 +653,38 @@ def process_inbound_event(job_id: str) -> None:
                                     user_id,
                                     chat_id,
                                     _weekly_nutrition_reply(session, user_id),
+                                )
+                            elif command in (
+                                "/nutritiontrends", "/reusable", "/savemeal",
+                                "/cancelsavemeal",
+                            ) and not _message_is_private(event.payload):
+                                _add_text_outbox(
+                                    session, user_id, chat_id,
+                                    "For privacy, manage reusable meals and nutrition trends "
+                                    "in a private chat with RNR.",
+                                )
+                            elif command == "/nutritiontrends":
+                                _add_text_outbox(
+                                    session, user_id, chat_id,
+                                    _nutrition_trends_reply(session, user_id),
+                                )
+                            elif command == "/reusable":
+                                reply, markup = _reusable_meals_reply(session, user_id)
+                                _add_text_outbox(session, user_id, chat_id, reply, markup)
+                            elif command == "/savemeal":
+                                _save_reusable_meal(
+                                    session, user_id, chat_id, _command_arguments(text)
+                                )
+                            elif command == "/cancelsavemeal":
+                                result = session.execute(
+                                    delete(ReusableMealSetup).where(
+                                        ReusableMealSetup.user_id == user_id
+                                    )
+                                )
+                                _add_text_outbox(
+                                    session, user_id, chat_id,
+                                    "Meal selection canceled." if result.rowcount
+                                    else "No meal is waiting to be named.",
                                 )
                             elif command == "/timezone" and not _message_is_private(
                                 event.payload
@@ -1736,6 +1777,10 @@ def _recent_meals_reply(
                 "text": f"Delete #{index}",
                 "callback_data": f"nutrition:delete:{meal.id}",
             },
+            {
+                "text": f"Save #{index}",
+                "callback_data": f"nutrition:save:{meal.id}",
+            },
         ]
         for index, meal in enumerate(displayed_meals, start=1)
     ]
@@ -1864,6 +1909,82 @@ def _weekly_nutrition_reply(session: Session, user_id: UUID) -> str:
             line += f" / {target} {unit} target ({average / target:.0%})"
         lines.append(line)
     lines.append("Progress reflects only logged meals and may be incomplete.")
+    return "\n".join(lines)
+
+
+def _nutrition_trends_reply(session: Session, user_id: UUID) -> str:
+    timezone, configured, invalid = _user_timezone(session, user_id)
+    today = datetime.now(timezone).date()
+    current_monday = today - timedelta(days=today.weekday())
+    first_monday = current_monday - timedelta(weeks=3)
+    start, _ = _nutrition_day_bounds(first_monday, timezone)
+    _, end = _nutrition_day_bounds(today, timezone)
+    meals = list(session.scalars(select(NutritionLog).where(
+        NutritionLog.user_id == user_id,
+        NutritionLog.consumed_at >= start,
+        NutritionLog.consumed_at < end,
+    )))
+    weeks: dict[date, list[tuple[date, NutritionLog]]] = defaultdict(list)
+    for meal in meals:
+        consumed_at = meal.consumed_at
+        if consumed_at is None:
+            continue
+        if consumed_at.tzinfo is None:
+            consumed_at = consumed_at.replace(tzinfo=UTC)
+        day = consumed_at.astimezone(timezone).date()
+        weeks[day - timedelta(days=day.weekday())].append((day, meal))
+
+    goal = session.scalar(select(NutritionGoal).where(NutritionGoal.user_id == user_id))
+    lines = [
+        f"Nutrition trends (local Monday-Sunday weeks; {timezone.key}; approximate)",
+        "Averages use logged days only; unlogged days are not zero.",
+        "Current week may be incomplete. Estimates reflect only logged meals.",
+        (
+            "Progress compares each week with your current daily goals, not historical goals."
+            if goal is not None else "No current goals. Use /setgoals to set targets."
+        ),
+    ]
+    if invalid:
+        lines.append("Your saved timezone is invalid; using UTC. Update it with /timezone.")
+    elif not configured:
+        lines.append("Using UTC by default. Set your local timezone with /timezone.")
+
+    metrics = (
+        ("Calories", "calories", goal.calories if goal else None, "kcal"),
+        ("Protein", "protein_grams", goal.protein_grams if goal else None, "g"),
+        ("Carbohydrates", "carbohydrates_grams", goal.carbohydrates_grams if goal else None, "g"),
+        ("Fat", "fat_grams", goal.fat_grams if goal else None, "g"),
+        ("Fiber", "fiber_grams", goal.fiber_grams if goal else None, "g"),
+    )
+    for offset in range(3, -1, -1):
+        monday = current_monday - timedelta(weeks=offset)
+        last_day = min(monday + timedelta(days=6), today)
+        period = weeks.get(monday, [])
+        days_logged = len({day for day, _ in period})
+        days_elapsed = (last_day - monday).days + 1
+        suffix = " (current, partial)" if offset == 0 and days_elapsed < 7 else ""
+        lines.extend([
+            "",
+            f"{monday.isoformat()} to {last_day.isoformat()}{suffix}: "
+            f"{days_logged}/{days_elapsed} days logged",
+        ])
+        if not period:
+            lines.append("No meals logged.")
+            continue
+        for label, attribute, target, unit in metrics:
+            values = [getattr(meal, attribute) for _, meal in period]
+            recorded = [value for value in values if value is not None]
+            if not recorded:
+                lines.append(f"{label}: not recorded")
+                continue
+            average = sum(recorded) / days_logged
+            line = f"{label}: ~{sum(recorded):g} {unit} total; ~{average:.1f} {unit}/logged day"
+            missing = len(values) - len(recorded)
+            if missing:
+                line += f" (incomplete: {missing} missing)"
+            elif target is not None and target > 0:
+                line += f" ({average / target:.0%} of current goal)"
+            lines.append(line)
     return "\n".join(lines)
 
 
@@ -2282,6 +2403,130 @@ def _nutrition_reply_markup(
     }
 
 
+def _reusable_meals_reply(
+    session: Session, user_id: UUID, page: int = 0
+) -> tuple[str, dict[str, object] | None]:
+    meals = list(session.scalars(
+        select(ReusableMeal).where(ReusableMeal.user_id == user_id)
+        .order_by(ReusableMeal.name_key, ReusableMeal.id)
+        .offset(page * RECENT_NUTRITION_LIMIT)
+        .limit(RECENT_NUTRITION_LIMIT + 1)
+    ))
+    has_older = len(meals) > RECENT_NUTRITION_LIMIT
+    meals = meals[:RECENT_NUTRITION_LIMIT]
+    lines = [f"Reusable meals - page {page + 1}:"]
+    keyboard: list[list[dict[str, str]]] = []
+    for index, meal in enumerate(meals, start=1):
+        lines.append(f"{index}. {meal.name} - ~{meal.calories} kcal")
+        keyboard.append([
+            {"text": f"Log #{index}", "callback_data": f"nutrition:reuse:{meal.id}"},
+            {"text": f"Delete #{index}", "callback_data": f"nutrition:rdelete:{meal.id}"},
+        ])
+    if not meals:
+        lines.append("No reusable meals on this page. Use /meals and select Save to create one.")
+    navigation = []
+    if page:
+        navigation.append({"text": "Newer", "callback_data": f"nutrition:rpage:{page - 1}"})
+    if has_older:
+        navigation.append({"text": "Older", "callback_data": f"nutrition:rpage:{page + 1}"})
+    if navigation:
+        keyboard.append(navigation)
+    return "\n".join(lines), {"inline_keyboard": keyboard} if keyboard else None
+
+
+def _nutrition_log_extraction(log: NutritionLog) -> NutritionExtraction:
+    return NutritionExtraction.model_validate({
+        "status": "meal", "description": log.description, "calories": log.calories,
+        "protein_grams": log.protein_grams, "carbohydrates_grams": log.carbohydrates_grams,
+        "fat_grams": log.fat_grams, "fiber_grams": log.fiber_grams,
+    })
+
+
+def _start_reusable_meal_setup(
+    session: Session, user_id: UUID, chat_id: str, log_id: UUID
+) -> str:
+    session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
+    log = session.scalar(select(NutritionLog).where(
+        NutritionLog.id == log_id, NutritionLog.user_id == user_id
+    ).with_for_update())
+    if log is None:
+        return "That meal is no longer available."
+    try:
+        _nutrition_log_extraction(log)
+    except ValidationError:
+        return "This meal is missing details needed to reuse it safely."
+    setup = session.scalar(select(ReusableMealSetup).where(
+        ReusableMealSetup.user_id == user_id
+    ).with_for_update())
+    if setup is None:
+        setup = ReusableMealSetup(
+            user_id=user_id, nutrition_log_id=log_id,
+            expires_at=datetime.now(UTC) + WORKOUT_DRAFT_TTL,
+        )
+        session.add(setup)
+    else:
+        setup.nutrition_log_id = log_id
+        setup.expires_at = datetime.now(UTC) + WORKOUT_DRAFT_TTL
+    _add_text_outbox(
+        session, user_id, chat_id,
+        f"Selected: {log.description}\n"
+        "Send /savemeal followed by a name (up to 60 characters), for example "
+        "/savemeal Breakfast. This selection expires in 30 minutes. "
+        "Use /cancelsavemeal to cancel.",
+    )
+    return "Send /savemeal with a name."
+
+
+def _save_reusable_meal(
+    session: Session, user_id: UUID, chat_id: str, name: str
+) -> None:
+    name = " ".join(name.split())
+    key = name.casefold()
+    session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
+    setup = session.scalar(select(ReusableMealSetup).where(
+        ReusableMealSetup.user_id == user_id
+    ).with_for_update())
+    if setup is None or _is_expired(setup.expires_at):
+        if setup is not None:
+            session.delete(setup)
+        reply = "No meal is waiting to be named. Use /meals and select Save."
+    elif not name or "\x00" in name or len(name) > 60 or len(key) > 120:
+        reply = "Choose a meal name of 1 to 60 characters using /savemeal <name>."
+    elif session.scalar(select(ReusableMeal.id).where(
+        ReusableMeal.user_id == user_id, ReusableMeal.name_key == key
+    )) is not None:
+        reply = "That name is already in use. Choose another name or delete it via /reusable."
+    else:
+        log = session.scalar(select(NutritionLog).where(
+            NutritionLog.id == setup.nutrition_log_id, NutritionLog.user_id == user_id
+        ).with_for_update())
+        if log is None:
+            session.delete(setup)
+            reply = "That meal is no longer available. Use /meals to select another."
+        else:
+            try:
+                meal = _nutrition_log_extraction(log)
+            except ValidationError:
+                session.delete(setup)
+                reply = "This meal is missing details needed to reuse it safely."
+            else:
+                assert meal.description is not None
+                assert meal.calories is not None
+                assert meal.protein_grams is not None
+                assert meal.carbohydrates_grams is not None
+                assert meal.fat_grams is not None
+                session.add(ReusableMeal(
+                    user_id=user_id, name=name, name_key=key,
+                    description=meal.description, calories=meal.calories,
+                    protein_grams=meal.protein_grams,
+                    carbohydrates_grams=meal.carbohydrates_grams,
+                    fat_grams=meal.fat_grams, fiber_grams=meal.fiber_grams,
+                ))
+                session.delete(setup)
+                reply = f"Saved reusable meal: {name}. Use /reusable to log it."
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
 def _nutrition_extraction(draft: NutritionDraft) -> NutritionExtraction:
     return NutritionExtraction.model_validate(
         {
@@ -2522,17 +2767,7 @@ def _start_nutrition_edit(
     if log is None:
         return "That meal is no longer available."
     try:
-        current_meal = NutritionExtraction.model_validate(
-            {
-                "status": "meal",
-                "description": log.description,
-                "calories": log.calories,
-                "protein_grams": log.protein_grams,
-                "carbohydrates_grams": log.carbohydrates_grams,
-                "fat_grams": log.fat_grams,
-                "fiber_grams": log.fiber_grams,
-            }
-        )
+        current_meal = _nutrition_log_extraction(log)
     except ValidationError:
         return "This saved meal is missing estimates needed for a safe edit; it is unchanged."
 
@@ -2633,6 +2868,10 @@ def _delete_nutrition_log(
         return "That meal is no longer available."
     if edit_draft is not None:
         session.delete(edit_draft)
+    session.execute(delete(ReusableMealSetup).where(
+        ReusableMealSetup.user_id == user_id,
+        ReusableMealSetup.nutrition_log_id == log_id,
+    ))
     session.delete(log)
     return "Meal deleted."
 
@@ -2644,6 +2883,7 @@ def _handle_nutrition_message(
     extraction: NutritionExtraction,
     *,
     created_at: datetime | None = None,
+    reused_name: str | None = None,
 ) -> None:
     if extraction.status == "not_meal":
         _add_text_outbox(
@@ -2704,7 +2944,6 @@ def _handle_nutrition_message(
     assert extraction.protein_grams is not None
     assert extraction.carbohydrates_grams is not None
     assert extraction.fat_grams is not None
-    assert extraction.fiber_grams is not None
     draft = NutritionDraft(
         user_id=user_id,
         description=extraction.description,
@@ -2727,7 +2966,10 @@ def _handle_nutrition_message(
         session,
         user_id,
         chat_id,
-        nutrition_preview(extraction),
+        (
+            f"Reusing {reused_name}; these are the saved estimates, not a new calculation.\n\n"
+            if reused_name else ""
+        ) + nutrition_preview(extraction),
         _nutrition_reply_markup(draft.id),
     )
 
@@ -2882,6 +3124,17 @@ def _handle_nutrition_callback(
             )
             _add_text_outbox(session, user_id, chat_id, reply, reply_markup)
             feedback = "Meal history updated."
+    elif action == "rpage" and chat_id is not None:
+        try:
+            page = int(parts[2])
+            if str(page) != parts[2] or not 0 <= page <= 100000:
+                raise ValueError("Invalid page")
+        except ValueError:
+            feedback = "This reusable meal page is invalid. Use /reusable."
+        else:
+            reply, markup = _reusable_meals_reply(session, user_id, page)
+            _add_text_outbox(session, user_id, chat_id, reply, markup)
+            feedback = "Reusable meals updated."
     elif action in ("confirm", "cancel") and target_id is not None:
         draft = session.scalar(
             select(NutritionDraft)
@@ -2944,6 +3197,52 @@ def _handle_nutrition_callback(
             feedback = "Meal saved with approximate nutrition estimates."
     elif action == "edit" and target_id is not None and chat_id is not None:
         feedback = _start_nutrition_edit(session, user_id, chat_id, target_id)
+    elif action == "save" and target_id is not None and chat_id is not None:
+        feedback = _start_reusable_meal_setup(session, user_id, chat_id, target_id)
+    elif action == "reuse" and target_id is not None and chat_id is not None:
+        reusable = session.scalar(select(ReusableMeal).where(
+            ReusableMeal.id == target_id, ReusableMeal.user_id == user_id
+        ))
+        if reusable is None:
+            feedback = "That reusable meal is no longer available."
+        else:
+            extraction = NutritionExtraction.model_validate({
+                "status": "meal", "description": reusable.description,
+                "calories": reusable.calories, "protein_grams": reusable.protein_grams,
+                "carbohydrates_grams": reusable.carbohydrates_grams,
+                "fat_grams": reusable.fat_grams, "fiber_grams": reusable.fiber_grams,
+            })
+            _handle_nutrition_message(
+                session, user_id, chat_id, extraction, reused_name=reusable.name
+            )
+            feedback = "See the message for your meal preview."
+    elif action == "rdelete" and target_id is not None and chat_id is not None:
+        reusable = session.scalar(select(ReusableMeal).where(
+            ReusableMeal.id == target_id, ReusableMeal.user_id == user_id
+        ))
+        if reusable is None:
+            feedback = "That reusable meal is no longer available."
+        else:
+            _add_text_outbox(
+                session, user_id, chat_id,
+                f"Delete reusable meal {reusable.name}? Previously logged meals are unchanged.",
+                {"inline_keyboard": [[
+                    {"text": "Delete reusable meal", "callback_data": f"nutrition:rdc:{reusable.id}"},
+                    {"text": "Keep meal", "callback_data": f"nutrition:rkeep:{reusable.id}"},
+                ]]},
+            )
+            feedback = "Please confirm deletion in the chat."
+    elif action == "rdc" and target_id is not None:
+        reusable = session.scalar(select(ReusableMeal).where(
+            ReusableMeal.id == target_id, ReusableMeal.user_id == user_id
+        ).with_for_update())
+        if reusable is None:
+            feedback = "That reusable meal is no longer available."
+        else:
+            session.delete(reusable)
+            feedback = "Reusable meal deleted. Logged meals are unchanged."
+    elif action == "rkeep" and target_id is not None:
+        feedback = "Reusable meal unchanged."
     elif action == "delete" and target_id is not None and chat_id is not None:
         feedback = _request_nutrition_delete(session, user_id, chat_id, target_id)
     elif action == "delete_confirm" and target_id is not None:
@@ -3540,6 +3839,11 @@ class OutboxWorker(Worker):
                 session.execute(
                     delete(NutritionPhotoSetup).where(
                         NutritionPhotoSetup.expires_at <= datetime.now(UTC)
+                    )
+                )
+                session.execute(
+                    delete(ReusableMealSetup).where(
+                        ReusableMealSetup.expires_at <= datetime.now(UTC)
                     )
                 )
             _deliver_pending_outbox_messages()

@@ -36,6 +36,15 @@ meals without a consumption time use their saved time. Edit and Delete actions
 remain available on each page. Editing creates a temporary estimate preview and
 does not change the saved meal until confirmation; the original logged time is
 preserved. Deleting requires a second confirmation.
+To reuse a confirmed meal, choose its Save button in `/meals`, then name the
+copy with `/savemeal <name>` within 30 minutes. Names are unique per user
+(case-insensitive); `/cancelsavemeal` cancels the selection. `/reusable` lists
+named copies with Log and Delete buttons and pagination. Logging one uses its
+stored estimates without an LLM request and shows a preview to confirm or
+cancel. Copies are independent of later edits or deletion of the original meal;
+deleting a copy does not delete logged meals. A confirmed meal needs a
+description and calorie, protein, carbohydrate, and fat estimates to be saved
+as a reusable copy; fiber may be unrecorded.
 With photo analysis configured, send a meal photo in a private chat. The
 worker sends it to DigitalOcean serverless inference, shows a tentative food
 identification, and asks the user to confirm the food and provide portions and
@@ -58,6 +67,11 @@ macros, and fiber. Averages use only days with logged meals and compare complete
 nutrient estimates with the current daily targets, if set. Missing estimates are
 marked incomplete; unlogged days are not treated as zero intake. Historical
 meals without a consumption time are excluded from these daily totals.
+`/nutritiontrends` compares four local Monday-Sunday weeks, including the
+current partial week. Each week shows nutrient totals and averages per logged
+day; days without meals are not treated as zero. Missing nutrient estimates are
+marked incomplete, and progress compares complete estimates with current daily
+goals, not historical goals. Meals without a consumption time are excluded.
 Optional `/setgoals` guides adults through age, equation sex marker, height,
 weight, weekly training sessions, average steps, and primary goal; it shows a
 proposal and saves nothing until the user confirms. The calculation uses
@@ -145,8 +159,8 @@ Workout confirmation/edit drafts, nutrition confirmation drafts, fiber
 tracking, live workout sessions, nutrition goals, and photo clarification require Alembic revisions
 `0003_workout_edit_drafts`, `0004_nutrition_drafts`, `0005_nutrition_fiber`,
 `0006_live_workout_sessions`, `0007_nutrition_goals`,
-`0008_nutrition_log_edits`, `0009_nutrition_photo_setup`, and
-`0010_nutrition_ingredients`. Run
+`0008_nutrition_log_edits`, `0009_nutrition_photo_setup`,
+`0010_nutrition_ingredients`, and `0011_reusable_meals`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 

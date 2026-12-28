@@ -29,9 +29,16 @@ from app.db.models import (
     NutritionLog,
     NutritionPhotoSetup,
     OutboxMessage,
+    ReusableMeal,
+    ReusableMealSetup,
     UserProfile,
 )
-from app.worker import _nutrition_day_bounds, _weekly_nutrition_reply, process_inbound_event
+from app.worker import (
+    _nutrition_day_bounds,
+    _nutrition_trends_reply,
+    _weekly_nutrition_reply,
+    process_inbound_event,
+)
 
 
 def _meal(
@@ -1185,6 +1192,315 @@ class NutritionWorkerTests(unittest.TestCase):
         ):
             process_inbound_event(invalid_job)
         self.assertIn("page is invalid", answer.call_args.args[1])
+
+    def test_reusable_meal_snapshot_reuse_confirm_and_delete(self) -> None:
+        meal_id = self._save_meal()
+        self._send(self._meal_payload("401", "/meals"), "401")
+        with self.session_factory() as session:
+            history = next(
+                item for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "401"
+            )
+            button = history.payload["reply_markup"]["inline_keyboard"][0][2]
+        self.assertEqual(button["callback_data"], f"nutrition:save:{meal_id}")
+
+        selection = self._create_job(self._callback_payload("save", button["callback_data"]), "402")
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="402"),
+        ):
+            process_inbound_event(selection)
+        self._send(self._meal_payload("403", "/savemeal Breakfast"), "403")
+        with self.session_factory() as session, session.begin():
+            saved = session.scalar(select(ReusableMeal))
+            assert saved is not None
+            saved_id = saved.id
+            self.assertEqual(saved.description, "2 eggs and toast")
+            source = session.get(NutritionLog, meal_id)
+            assert source is not None
+            source.description = "edited original"
+            source.calories = 999
+            self.assertIsNone(session.scalar(select(ReusableMealSetup)))
+        self._send(self._meal_payload("404", "/reusable"), "404")
+        with self.session_factory() as session:
+            listing = next(
+                item for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "404"
+            )
+            buttons = listing.payload["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(buttons[0]["callback_data"], f"nutrition:reuse:{saved_id}")
+
+        reuse = self._create_job(self._callback_payload("reuse", buttons[0]["callback_data"]), "405")
+        with (
+            patch("app.worker.extract_nutrition") as extract,
+            patch("app.worker.correct_nutrition") as correct,
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="405"),
+        ):
+            process_inbound_event(reuse)
+        extract.assert_not_called()
+        correct.assert_not_called()
+        with self.session_factory() as session:
+            draft = session.scalar(select(NutritionDraft))
+            assert draft is not None
+            draft_id = draft.id
+            self.assertEqual(draft.description, "2 eggs and toast")
+            self.assertEqual(draft.calories, 350)
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 1)
+            preview = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "405"
+            )
+        self.assertIn("saved estimates, not a new calculation", preview)
+        for event_id in ("406", "407"):
+            job = self._create_job(
+                self._callback_payload(f"confirm-{event_id}", f"nutrition:confirm:{draft_id}"),
+                event_id,
+            )
+            with patch("app.worker.answer_callback_query"), patch("app.worker.remove_inline_keyboard"):
+                process_inbound_event(job)
+        with self.session_factory() as session:
+            logs = list(session.scalars(select(NutritionLog).where(NutritionLog.id != meal_id)))
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0].calories, 350)
+            self.assertGreater(logs[0].consumed_at, datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=2))
+
+        original_delete = self._create_job(
+            self._callback_payload("delete-original", f"nutrition:delete_confirm:{meal_id}"),
+            "426",
+        )
+        with patch("app.worker.answer_callback_query"), patch("app.worker.remove_inline_keyboard"):
+            process_inbound_event(original_delete)
+        with self.session_factory() as session:
+            self.assertIsNone(session.get(NutritionLog, meal_id))
+            self.assertIsNotNone(session.get(ReusableMeal, saved_id))
+
+        request = self._create_job(
+            self._callback_payload("delete-reusable", buttons[1]["callback_data"]), "408"
+        )
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="408"),
+        ):
+            process_inbound_event(request)
+        with self.session_factory() as session:
+            prompt = next(
+                item for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "408"
+            )
+            delete_data = prompt.payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            self.assertIsNotNone(session.get(ReusableMeal, saved_id))
+        delete = self._create_job(self._callback_payload("confirm-delete-reusable", delete_data), "409")
+        with patch("app.worker.answer_callback_query"), patch("app.worker.remove_inline_keyboard"):
+            process_inbound_event(delete)
+        with self.session_factory() as session:
+            self.assertIsNone(session.get(ReusableMeal, saved_id))
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 1)
+
+    def test_reusable_names_expiry_permissions_and_incomplete_meals(self) -> None:
+        meal_id = self._save_meal()
+        user_id = self._user_id()
+
+        def select_meal(event_id: str, target: UUID) -> None:
+            job = self._create_job(
+                self._callback_payload(f"select-{event_id}", f"nutrition:save:{target}"),
+                event_id,
+            )
+            with (
+                patch("app.worker.answer_callback_query"),
+                patch("app.worker.remove_inline_keyboard"),
+                patch("app.worker.send_message", return_value=event_id),
+            ):
+                process_inbound_event(job)
+
+        select_meal("410", meal_id)
+        self._send(self._meal_payload("411", "/savemeal Breakfast"), "411")
+        select_meal("412", meal_id)
+        self._send(self._meal_payload("413", "/savemeal BREAKFAST"), "413")
+        with self.session_factory() as session, session.begin():
+            self.assertEqual(session.scalar(select(func.count(ReusableMeal.id))), 1)
+            setup = session.scalar(select(ReusableMealSetup))
+            assert setup is not None
+            setup.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            duplicate_reply = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "413"
+            )
+        self.assertIn("already in use", duplicate_reply)
+        self._send(self._meal_payload("414", "/savemeal Lunch"), "414")
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(ReusableMealSetup)))
+            self.assertEqual(session.scalar(select(func.count(ReusableMeal.id))), 1)
+
+        with self.session_factory() as session, session.begin():
+            other = UserProfile()
+            session.add(other)
+            session.flush()
+            private_meal = NutritionLog(user_id=other.id, description="private", calories=100)
+            session.add(private_meal)
+            session.flush()
+            private_id = private_meal.id
+            incomplete = NutritionLog(user_id=user_id, description="incomplete", calories=100)
+            session.add(incomplete)
+            session.flush()
+            incomplete_id = incomplete.id
+        for event_id, target, expected in (
+            ("415", private_id, "no longer available"),
+            ("416", incomplete_id, "missing details"),
+        ):
+            job = self._create_job(
+                self._callback_payload(f"invalid-{event_id}", f"nutrition:save:{target}"),
+                event_id,
+            )
+            with (
+                patch("app.worker.answer_callback_query") as answer,
+                patch("app.worker.remove_inline_keyboard"),
+            ):
+                process_inbound_event(job)
+            self.assertIn(expected, answer.call_args.args[1])
+        group = self._meal_payload("417", "/reusable")
+        group["message"]["chat"] = {"id": -100, "type": "group"}
+        self._send(group, "417")
+        with self.session_factory() as session:
+            reply = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "417"
+            )
+        self.assertIn("private chat", reply)
+        self.assertNotIn("Breakfast", reply)
+
+        select_meal("418", meal_id)
+        self._send(self._meal_payload("419", "/cancelsavemeal"), "419")
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(ReusableMealSetup)))
+            self.assertEqual(session.scalar(select(func.count(ReusableMeal.id))), 1)
+
+    def test_reusable_pagination_conflicts_and_missing_fiber(self) -> None:
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            for index in range(11):
+                session.add(ReusableMeal(
+                    user_id=user_id, name=f"Meal {index:02}", name_key=f"meal {index:02}",
+                    description="oatmeal", calories=150, protein_grams=5,
+                    carbohydrates_grams=27, fat_grams=3, fiber_grams=None,
+                ))
+        self._send(self._meal_payload("420", "/reusable"), "420")
+        with self.session_factory() as session:
+            listing = next(
+                item for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "420"
+            )
+            keyboard = listing.payload["reply_markup"]["inline_keyboard"]
+            reuse_data = keyboard[0][0]["callback_data"]
+            self.assertEqual(keyboard[-1][0]["callback_data"], "nutrition:rpage:1")
+        page = self._create_job(self._callback_payload("reusable-page", "nutrition:rpage:1"), "421")
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+            patch("app.worker.send_message", return_value="421"),
+        ):
+            process_inbound_event(page)
+        with self.session_factory() as session:
+            page_reply = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "421"
+            )
+        self.assertIn("Meal 10", page_reply)
+
+        for event_id in ("422", "423"):
+            job = self._create_job(self._callback_payload(f"reuse-{event_id}", reuse_data), event_id)
+            with (
+                patch("app.worker.answer_callback_query"),
+                patch("app.worker.remove_inline_keyboard"),
+                patch("app.worker.send_message", return_value=event_id),
+            ):
+                process_inbound_event(job)
+        with self.session_factory() as session:
+            draft = session.scalar(select(NutritionDraft))
+            assert draft is not None
+            draft_id = draft.id
+            self.assertIsNone(draft.fiber_grams)
+            replies = {
+                item.provider_message_id: item.payload["text"]
+                for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id in ("422", "423")
+            }
+        self.assertIn("Fiber: not recorded", replies["422"])
+        self.assertIn("already have a meal estimate", replies["423"])
+        cancel = self._create_job(
+            self._callback_payload("cancel-reuse", f"nutrition:cancel:{draft_id}"), "424"
+        )
+        with patch("app.worker.answer_callback_query"), patch("app.worker.remove_inline_keyboard"):
+            process_inbound_event(cancel)
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+            self.assertEqual(session.scalar(select(func.count(ReusableMeal.id))), 11)
+
+    def test_nutrition_trends_calendar_weeks_dst_and_incomplete_data(self) -> None:
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            profile = session.get(UserProfile, user_id)
+            assert profile is not None
+            profile.timezone = "America/Los_Angeles"
+            session.add(NutritionGoal(
+                user_id=user_id, goal="recomp", calories=2000, protein_grams=100,
+                carbohydrates_grams=200, fat_grams=60, fiber_grams=30,
+            ))
+            for when, calories, fiber in (
+                (datetime(2024, 3, 11, 6, 59, tzinfo=UTC), 600, None),
+                (datetime(2024, 3, 11, 7, 1, tzinfo=UTC), 1000, 10),
+                (datetime(2024, 3, 11, 8, 0, tzinfo=UTC), 0, None),
+                (datetime(2024, 3, 12, 19, 0, tzinfo=UTC), 200, 5),
+                (datetime(2024, 3, 14, 7, 0, tzinfo=UTC), 9999, 1),
+            ):
+                session.add(NutritionLog(
+                    user_id=user_id, consumed_at=when, description="meal",
+                    calories=calories, protein_grams=20, carbohydrates_grams=30,
+                    fat_grams=10, fiber_grams=fiber,
+                ))
+            other = UserProfile()
+            session.add(other)
+            session.flush()
+            session.add(NutritionLog(
+                user_id=other.id, consumed_at=datetime(2024, 3, 12, 19, tzinfo=UTC),
+                calories=8888,
+            ))
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2024, 3, 13, 12, tzinfo=UTC)
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        with patch("app.worker.datetime", FixedDateTime), self.session_factory() as session:
+            reply = _nutrition_trends_reply(session, user_id)
+        self.assertIn("2024-02-19 to 2024-02-25: 0/7 days logged", reply)
+        self.assertIn("2024-03-04 to 2024-03-10: 1/7 days logged", reply)
+        self.assertIn("2024-03-11 to 2024-03-13 (current, partial): 2/3 days logged", reply)
+        self.assertIn("Calories: ~1200 kcal total; ~600.0 kcal/logged day (30% of current goal)", reply)
+        self.assertIn("Fiber: not recorded", reply)
+        self.assertIn("Fiber: ~15 g total; ~7.5 g/logged day (incomplete: 1 missing)", reply)
+        self.assertIn("current daily goals, not historical goals", reply)
+        self.assertNotIn("9999", reply)
+        self.assertNotIn("8888", reply)
+
+        self._send(
+            {"message": {
+                "from": {"id": 456}, "chat": {"id": -100, "type": "group"},
+                "text": "/nutritiontrends",
+            }},
+            "425",
+        )
+        with self.session_factory() as session:
+            group_reply = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "425"
+            )
+        self.assertIn("private chat", group_reply)
+        self.assertNotIn("Nutrition trends (", group_reply)
 
     def test_weekly_summary_uses_local_days_and_flags_missing_nutrients(self) -> None:
         user_id = self._user_id()
