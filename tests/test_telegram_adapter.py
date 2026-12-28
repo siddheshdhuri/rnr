@@ -1,6 +1,7 @@
+import logging
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 from pydantic import SecretStr
@@ -8,6 +9,7 @@ from pydantic import SecretStr
 from app.adapters.telegram import (
     TelegramDeliveryError,
     answer_callback_query,
+    download_photo,
     remove_inline_keyboard,
     send_message,
 )
@@ -72,6 +74,86 @@ class TelegramAdapterTests(unittest.TestCase):
                 send_message("123", "Hello")
 
         self.assertNotIn(token, str(raised.exception))
+
+    def test_downloads_photo_with_bounded_stream_and_detects_format(self) -> None:
+        settings = SimpleNamespace(telegram_bot_token=SecretStr("test-token"))
+        response = MagicMock()
+        response.iter_bytes.return_value = iter([b"\xff\xd8\xfftest"])
+        stream = MagicMock()
+        stream.__enter__.return_value = response
+        with (
+            patch("app.adapters.telegram.get_settings", return_value=settings),
+            patch(
+                "app.adapters.telegram._call_telegram",
+                return_value={"result": {"file_path": "photos/file_1.jpg", "file_size": 7}},
+            ) as get_file,
+            patch("app.adapters.telegram.httpx.stream", return_value=stream) as get,
+        ):
+            image, mime_type = download_photo("telegram-file-id")
+        self.assertEqual(image, b"\xff\xd8\xfftest")
+        self.assertEqual(mime_type, "image/jpeg")
+        get_file.assert_called_once_with("getFile", {"file_id": "telegram-file-id"})
+        self.assertFalse(get.call_args.kwargs["follow_redirects"])
+
+    def test_rejects_invalid_paths_oversized_and_unsupported_photos(self) -> None:
+        settings = SimpleNamespace(telegram_bot_token=SecretStr("test-token"))
+        for result in (
+            {"file_path": "../secret"},
+            {"file_path": "photos/file.jpg", "file_size": 6 * 1024 * 1024},
+        ):
+            with (
+                self.subTest(result=result),
+                patch("app.adapters.telegram.get_settings", return_value=settings),
+                patch("app.adapters.telegram._call_telegram", return_value={"result": result}),
+                patch("app.adapters.telegram.httpx.stream") as get,
+                self.assertRaises(TelegramDeliveryError),
+            ):
+                download_photo("id")
+            get.assert_not_called()
+
+        response = MagicMock()
+        response.iter_bytes.return_value = iter([b"not an image"])
+        stream = MagicMock()
+        stream.__enter__.return_value = response
+        with (
+            patch("app.adapters.telegram.get_settings", return_value=settings),
+            patch(
+                "app.adapters.telegram._call_telegram",
+                return_value={"result": {"file_path": "photos/file.jpg"}},
+            ),
+            patch("app.adapters.telegram.httpx.stream", return_value=stream),
+            self.assertRaises(TelegramDeliveryError),
+        ):
+            download_photo("id")
+
+    def test_photo_stream_size_is_bounded_even_without_file_size(self) -> None:
+        settings = SimpleNamespace(telegram_bot_token=SecretStr("test-token"))
+        response = MagicMock()
+        response.iter_bytes.return_value = iter([b"x" * (5 * 1024 * 1024 + 1)])
+        stream = MagicMock()
+        stream.__enter__.return_value = response
+        with (
+            patch("app.adapters.telegram.get_settings", return_value=settings),
+            patch(
+                "app.adapters.telegram._call_telegram",
+                return_value={"result": {"file_path": "photos/file.jpg"}},
+            ),
+            patch("app.adapters.telegram.httpx.stream", return_value=stream),
+            self.assertRaisesRegex(TelegramDeliveryError, "too large"),
+        ):
+            download_photo("id")
+
+    def test_httpx_request_logs_redact_telegram_bot_tokens(self) -> None:
+        logger = logging.getLogger("httpx")
+        with self.assertLogs("httpx", level="INFO") as captured:
+            logger.info(
+                'HTTP Request: %s %s "%s"',
+                "GET",
+                "https://api.telegram.org/file/botprivate-token/photos/file.jpg",
+                "200 OK",
+            )
+        self.assertNotIn("private-token", captured.output[0])
+        self.assertIn("bot[redacted]/photos/file.jpg", captured.output[0])
 
 
 if __name__ == "__main__":

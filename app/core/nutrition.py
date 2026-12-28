@@ -3,6 +3,23 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+class PhotoMealObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["food", "unclear"]
+    description: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_description(self) -> "PhotoMealObservation":
+        if self.status == "food":
+            if self.description is None or not self.description.strip():
+                raise ValueError("A food observation requires a description")
+            self.description = self.description.strip()
+        elif self.description is not None:
+            raise ValueError("Unclear observations cannot include a description")
+        return self
+
+
 class NutritionExtraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

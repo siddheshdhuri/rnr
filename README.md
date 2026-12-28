@@ -36,6 +36,17 @@ meals without a consumption time use their saved time. Edit and Delete actions
 remain available on each page. Editing creates a temporary estimate preview and
 does not change the saved meal until confirmation; the original logged time is
 preserved. Deleting requires a second confirmation.
+With photo analysis configured, send a meal photo in a private chat. The
+worker sends it to DigitalOcean serverless inference, shows a tentative food
+identification, and asks the user to confirm the food and provide portions and
+preparation using `/photo <details>`. It asks again if details remain unclear,
+then shows the usual approximate meal preview; nothing is logged until
+confirmation. `/cancelphoto` abandons the clarification. Photo requests expire
+after 30 minutes. Images are held in memory during processing, not saved by
+RNR; the temporary description, caption, and clarification answers are stored
+in PostgreSQL and removed on expiry or completion. Telegram update metadata,
+including captions and file IDs, remains in inbound events. DigitalOcean and
+Telegram may retain data under their own policies.
 The private-chat `/nutritionweek` command shows the last seven local calendar
 days, including today, with a text calorie chart and average daily calories,
 macros, and fiber. Averages use only days with logged meals and compare complete
@@ -102,7 +113,11 @@ and approximate meal nutrition. Workout and meal data are saved only after
 confirmation; corrections replace the preview and invalidate its old buttons.
 Drafts expire after 30 minutes. `/workouts` displays recent confirmed sessions
 with Edit/Delete actions. Edits use a correction and confirmation preview;
-deletion requires a second confirmation. Cardio, fasting, and vision processing
+deletion requires a second confirmation. For optional photo analysis, configure
+`VISION_API_KEY` with a DigitalOcean **model access key** and `VISION_MODEL`
+with an available vision-capable serverless model ID. These are separate from
+the existing agent endpoint and its key; keep `VISION_API_KEY` encrypted.
+Photo analysis incurs separate inference costs. Cardio and fasting
 remain subsequent MVP work.
 
 ### DigitalOcean App Platform
@@ -113,6 +128,8 @@ encrypted secrets on both components. Set `TELEGRAM_WEBHOOK_SECRET` as an
 encrypted API secret and `TELEGRAM_BOT_TOKEN` as an encrypted worker secret.
 Set `LLM_AGENT_ENDPOINT` as a worker runtime variable and `LLM_API_KEY` as an
 encrypted worker secret.
+For meal photos, set `VISION_API_KEY` as an encrypted worker secret and set
+`VISION_MODEL` to an available vision-capable DigitalOcean serverless model ID.
 Use the private connection strings and configure database trusted sources/VPC
 access for the app components. The app region is `lon` (DigitalOcean LON1).
 Outbox delivery retries with increasing delays and marks messages failed after
@@ -120,10 +137,10 @@ eight unsuccessful attempts. Delivery is at-least-once; if Telegram accepts a
 message but the response is lost, a retry can send a duplicate.
 
 Workout confirmation/edit drafts, nutrition confirmation drafts, fiber
-tracking, live workout sessions, and nutrition goals require Alembic revisions
+tracking, live workout sessions, nutrition goals, and photo clarification require Alembic revisions
 `0003_workout_edit_drafts`, `0004_nutrition_drafts`, `0005_nutrition_fiber`,
-`0006_live_workout_sessions`, `0007_nutrition_goals`, and
-`0008_nutrition_log_edits`. Run
+`0006_live_workout_sessions`, `0007_nutrition_goals`,
+`0008_nutrition_log_edits`, and `0009_nutrition_photo_setup`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 

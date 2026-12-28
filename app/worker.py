@@ -17,18 +17,21 @@ from app.adapters.llm import (
     WorkoutExtractionError,
     correct_nutrition,
     correct_workout,
+    describe_meal_photo,
     extract_nutrition,
+    extract_photo_nutrition,
     extract_workout,
     extract_workout_sets,
 )
 from app.adapters.telegram import (
     TelegramDeliveryError,
     answer_callback_query,
+    download_photo,
     remove_inline_keyboard,
     send_message,
 )
 from app.core.config import get_settings
-from app.core.nutrition import NutritionExtraction, nutrition_preview
+from app.core.nutrition import NutritionExtraction, PhotoMealObservation, nutrition_preview
 from app.core.nutrition_goals import (
     NutritionGoalInputs,
     NutritionGoalType,
@@ -52,6 +55,7 @@ from app.db.models import (
     NutritionGoal,
     NutritionGoalSetup,
     NutritionLog,
+    NutritionPhotoSetup,
     OutboxMessage,
     UserProfile,
     WorkoutDraft,
@@ -69,6 +73,8 @@ OUTBOX_SENDING_TIMEOUT = timedelta(minutes=5)
 WORKOUT_DRAFT_TTL = timedelta(minutes=30)
 ACTIVE_WORKOUT_TTL = timedelta(hours=8)
 NUTRITION_GOAL_SETUP_TTL = timedelta(hours=24)
+NUTRITION_PHOTO_SETUP_TTL = timedelta(minutes=30)
+NUTRITION_PHOTO_MAX_ANSWERS = 5
 RECENT_WORKOUT_LIMIT = 5
 RECENT_NUTRITION_LIMIT = 10
 WORKOUT_HISTORY_MESSAGE_LIMIT = 3500
@@ -126,6 +132,8 @@ def _telegram_message_reply(text: str | None) -> str:
             "/meals to browse or manage saved meals, and "
             "/nutritionweek for a weekly nutrition summary. Use "
             "/setgoals to propose optional daily targets. "
+            "Send a meal photo in private for analysis by DigitalOcean, then "
+            "clarify portions with /photo before confirming. "
             "Use /timezone Europe/London to set your local timezone."
         )
     return (
@@ -138,6 +146,8 @@ def _telegram_message_reply(text: str | None) -> str:
         "/meals to browse or manage saved meals, and "
         "/nutritionweek for a weekly nutrition summary. Use "
         "/setgoals to propose optional daily targets. "
+        "Send a meal photo in private for analysis by DigitalOcean, then "
+        "clarify portions with /photo before confirming. "
         "Use /timezone Europe/London to set your local timezone. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity."
@@ -148,6 +158,25 @@ def _message_text(payload: dict[str, object]) -> str | None:
     message = _telegram_message(payload)
     text = message.get("text") if message else None
     return text if isinstance(text, str) else None
+
+
+def _telegram_photo(payload: dict[str, object]) -> tuple[str, str | None] | None:
+    message = _telegram_message(payload)
+    photos = message.get("photo") if message else None
+    if not isinstance(photos, list) or not photos:
+        return None
+    photo = photos[-1]
+    if not isinstance(photo, dict):
+        return None
+    file_id = photo.get("file_id")
+    caption = message.get("caption") if message else None
+    if (
+        not isinstance(file_id, str)
+        or not file_id
+        or (caption is not None and (not isinstance(caption, str) or len(caption) > 1024))
+    ):
+        return None
+    return file_id, caption
 
 
 def _message_is_private(payload: dict[str, object]) -> bool:
@@ -225,9 +254,62 @@ def process_inbound_event(job_id: str) -> None:
     current_nutrition: NutritionExtraction | None = None
     nutrition_correction_expired = False
     nutrition_goal_setup_target: tuple[UUID, bool] | None = None
+    photo_message = _telegram_message(payload)
+    has_photo = photo_message is not None and "photo" in photo_message
+    photo_observation: PhotoMealObservation | None = None
+    photo_failed = False
+    photo_blocked = False
+    photo_caption: str | None = None
+    photo_target: tuple[UUID, str, str | None, list[str], bool] | None = None
+    photo_answer = _command_arguments(text) if text and command == "/photo" else ""
+    photo_extraction: NutritionExtraction | None = None
+    photo_extraction_failed = False
+    if has_photo and _message_is_private(payload) and _telegram_identity(payload) is not None:
+        with session_factory() as session:
+            existing_draft = _pending_nutrition_correction(session, payload)
+            existing_photo = _pending_nutrition_photo(session, payload)
+        photo_blocked = (
+            existing_draft is not None and not existing_draft[2]
+        ) or (existing_photo is not None and not existing_photo[4])
+        parsed_photo = _telegram_photo(payload)
+        settings = get_settings()
+        if not photo_blocked:
+            if (
+                parsed_photo is None
+                or settings.vision_api_key is None
+                or not settings.vision_model
+            ):
+                photo_failed = True
+            else:
+                file_id, photo_caption = parsed_photo
+                try:
+                    image, mime_type = download_photo(file_id)
+                    photo_observation = describe_meal_photo(image, mime_type, photo_caption)
+                except (TelegramDeliveryError, NutritionExtractionError) as error:
+                    logger.warning("Meal photo analysis failed (%s)", type(error).__name__)
+                    photo_failed = True
+    elif (
+        _telegram_callback(payload) is None
+        and _message_is_private(payload)
+        and command == "/photo"
+        and photo_answer
+        and len(photo_answer) <= 1000
+    ):
+        with session_factory() as session:
+            photo_target = _pending_nutrition_photo(session, payload)
+        if photo_target is not None:
+            _, description, caption, answers, expired = photo_target
+            if not expired and len(answers) < NUTRITION_PHOTO_MAX_ANSWERS:
+                try:
+                    photo_extraction = extract_photo_nutrition(
+                        description, caption, [*answers, photo_answer]
+                    )
+                except NutritionExtractionError:
+                    photo_extraction_failed = True
     if (
         _telegram_callback(payload) is None
         and _message_is_private(payload)
+        and not has_photo
         and text
         and not _is_command(text)
     ):
@@ -241,6 +323,7 @@ def process_inbound_event(job_id: str) -> None:
     if (
         _telegram_callback(payload) is None
         and _message_is_private(payload)
+        and not has_photo
         and text
         and command == "/meal"
         and meal_description
@@ -266,6 +349,7 @@ def process_inbound_event(job_id: str) -> None:
     elif (
         _telegram_callback(payload) is None
         and _message_is_private(payload)
+        and not has_photo
         and text
         and not _is_command(text)
         and nutrition_goal_setup_target is None
@@ -299,6 +383,11 @@ def process_inbound_event(job_id: str) -> None:
             session.execute(
                 delete(NutritionGoalSetup).where(
                     NutritionGoalSetup.expires_at <= datetime.now(UTC)
+                )
+            )
+            session.execute(
+                delete(NutritionPhotoSetup).where(
+                    NutritionPhotoSetup.expires_at <= datetime.now(UTC)
                 )
             )
             job = session.get(AgentJob, UUID(job_id))
@@ -380,7 +469,28 @@ def process_inbound_event(job_id: str) -> None:
                     chat_id = str(chat_id) if chat_id is not None else None
 
                     if chat_id is not None:
-                        if text and _is_command(text):
+                        if has_photo:
+                            if not _message_is_private(event.payload):
+                                _add_text_outbox(
+                                    session, user_id, chat_id,
+                                    "For privacy, send meal photos in a private chat with RNR.",
+                                )
+                            elif photo_blocked:
+                                _add_text_outbox(
+                                    session, user_id, chat_id,
+                                    "Finish or cancel your pending meal or photo before sending another photo.",
+                                )
+                            elif photo_failed or photo_observation is None:
+                                _add_text_outbox(
+                                    session, user_id, chat_id,
+                                    "I couldn't analyze that photo. Photo analysis may be unavailable "
+                                    "or the image may be unsupported. Nothing was saved; try /meal instead.",
+                                )
+                            else:
+                                _start_nutrition_photo(
+                                    session, user_id, chat_id, photo_observation, photo_caption
+                                )
+                        elif text and _is_command(text):
                             if command == "/setgoals" and not _message_is_private(
                                 event.payload
                             ):
@@ -581,6 +691,33 @@ def process_inbound_event(job_id: str) -> None:
                                                 "Use /nutrition to see today's local totals."
                                             )
                                 _add_text_outbox(session, user_id, chat_id, reply)
+                            elif command in ("/photo", "/cancelphoto") and not _message_is_private(
+                                event.payload
+                            ):
+                                _add_text_outbox(
+                                    session, user_id, chat_id,
+                                    "For privacy, manage meal photos in a private chat with RNR.",
+                                )
+                            elif command == "/cancelphoto":
+                                _cancel_nutrition_photo(session, user_id, chat_id)
+                            elif command == "/photo":
+                                if not photo_answer or len(photo_answer) > 1000:
+                                    _add_text_outbox(
+                                        session, user_id, chat_id,
+                                        "After sending a photo, use /photo followed by food, "
+                                        "portion, and preparation details (up to 1000 characters).",
+                                    )
+                                elif photo_target is None:
+                                    _add_text_outbox(
+                                        session, user_id, chat_id,
+                                        "There is no active photo to clarify, or it expired. "
+                                        "Send a new meal photo or use /meal.",
+                                    )
+                                else:
+                                    _handle_nutrition_photo_answer(
+                                        session, user_id, chat_id, photo_target,
+                                        photo_answer, photo_extraction, photo_extraction_failed,
+                                    )
                             elif command == "/meal" and not _message_is_private(
                                 event.payload
                             ):
@@ -2185,6 +2322,168 @@ def _pending_nutrition_correction(
     return draft.id, _nutrition_extraction(draft), _is_expired(draft.expires_at)
 
 
+def _pending_nutrition_photo(
+    session: Session, payload: dict[str, object]
+) -> tuple[UUID, str, str | None, list[str], bool] | None:
+    identity = _telegram_identity(payload)
+    if identity is None or identity[1] is None:
+        return None
+    link = session.scalar(
+        select(ChannelUserLink).where(
+            ChannelUserLink.provider == "telegram",
+            ChannelUserLink.provider_user_id == identity[0],
+            ChannelUserLink.provider_chat_id == identity[1],
+        )
+    )
+    if link is None:
+        return None
+    setup = session.scalar(
+        select(NutritionPhotoSetup).where(NutritionPhotoSetup.user_id == link.user_id)
+    )
+    if setup is None:
+        return None
+    return (
+        setup.id, setup.description, setup.caption, list(setup.answers),
+        _is_expired(setup.expires_at),
+    )
+
+
+def _start_nutrition_photo(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    observation: PhotoMealObservation,
+    caption: str | None,
+) -> None:
+    if observation.status != "food" or observation.description is None:
+        _add_text_outbox(
+            session, user_id, chat_id,
+            "I couldn't identify the food clearly. Nothing was saved. "
+            "Try a clearer photo or describe the meal with /meal.",
+        )
+        return
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    draft = session.scalar(
+        select(NutritionDraft)
+        .where(NutritionDraft.user_id == user_id)
+        .with_for_update()
+    )
+    if draft is not None and _is_expired(draft.expires_at):
+        session.delete(draft)
+        session.flush()
+        draft = None
+    setup = session.scalar(
+        select(NutritionPhotoSetup)
+        .where(NutritionPhotoSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if setup is not None and _is_expired(setup.expires_at):
+        session.delete(setup)
+        session.flush()
+        setup = None
+    if draft is not None or setup is not None:
+        _add_text_outbox(
+            session, user_id, chat_id,
+            "Finish or cancel your pending meal or photo before sending another photo.",
+        )
+        return
+    session.add(
+        NutritionPhotoSetup(
+            user_id=user_id,
+            description=observation.description,
+            caption=caption,
+            answers=[],
+            expires_at=datetime.now(UTC) + NUTRITION_PHOTO_SETUP_TTL,
+        )
+    )
+    _add_text_outbox(
+        session, user_id, chat_id,
+        f"Photo analyzed by DigitalOcean. I might see: {observation.description}.\n\n"
+        "Please confirm or correct the foods and tell me their amounts and preparation. "
+        "For example: /photo yes, 150 g grilled chicken and 1 cup cooked rice. "
+        "I won't estimate portions from the photo alone. "
+        "Use /cancelphoto to discard; this request expires after 30 minutes.",
+    )
+
+
+def _cancel_nutrition_photo(session: Session, user_id: UUID, chat_id: str) -> None:
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    setup = session.scalar(
+        select(NutritionPhotoSetup)
+        .where(NutritionPhotoSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if setup is None:
+        reply = "There is no active photo to cancel."
+    else:
+        session.delete(setup)
+        reply = "Photo clarification canceled. No meal was saved."
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
+def _handle_nutrition_photo_answer(
+    session: Session,
+    user_id: UUID,
+    chat_id: str,
+    target: tuple[UUID, str, str | None, list[str], bool],
+    answer: str,
+    extraction: NutritionExtraction | None,
+    extraction_failed: bool,
+) -> None:
+    setup_id, description, caption, previous_answers, expired = target
+    session.scalar(
+        select(UserProfile.id).where(UserProfile.id == user_id).with_for_update()
+    )
+    draft = session.scalar(
+        select(NutritionDraft)
+        .where(NutritionDraft.user_id == user_id)
+        .with_for_update()
+    )
+    setup = session.scalar(
+        select(NutritionPhotoSetup)
+        .where(NutritionPhotoSetup.id == setup_id, NutritionPhotoSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if setup is None:
+        reply = "That photo request expired or was canceled. Send a new photo; nothing was saved."
+    elif expired or _is_expired(setup.expires_at):
+        session.delete(setup)
+        reply = "That photo request expired. Send a new photo; nothing was saved."
+    elif (
+        setup.description != description
+        or setup.caption != caption
+        or setup.answers != previous_answers
+    ):
+        reply = "Your photo details changed while processing. Send /photo with your latest details again."
+    elif draft is not None and not _is_expired(draft.expires_at):
+        reply = "Finish or cancel your pending meal estimate, then send /photo with the details again."
+    elif len(previous_answers) >= NUTRITION_PHOTO_MAX_ANSWERS:
+        reply = "Too many clarification attempts. Use /cancelphoto and start again."
+    elif extraction_failed or extraction is None:
+        reply = "I couldn't process those photo details. Nothing was saved; please try /photo again."
+    elif extraction.status == "not_meal":
+        reply = "I couldn't identify meal details. Nothing was saved; use /photo with foods and portions."
+    elif extraction.status == "needs_clarification":
+        setup.answers = [*previous_answers, answer]
+        setup.expires_at = datetime.now(UTC) + NUTRITION_PHOTO_SETUP_TTL
+        reply = (
+            "I need clearer food, portion, or preparation details before estimating. "
+            "Nothing was saved. Send more details with /photo or use /cancelphoto."
+        )
+    else:
+        photo_created_at = setup.created_at
+        session.delete(setup)
+        _handle_nutrition_message(
+            session, user_id, chat_id, extraction, created_at=photo_created_at
+        )
+        return
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
 def _start_nutrition_edit(
     session: Session,
     user_id: UUID,
@@ -2205,6 +2504,14 @@ def _start_nutrition_edit(
         pending_draft = None
     if pending_draft is not None:
         return "Finish or cancel your pending meal estimate before editing a saved meal."
+
+    photo_setup = session.scalar(
+        select(NutritionPhotoSetup)
+        .where(NutritionPhotoSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if photo_setup is not None and not _is_expired(photo_setup.expires_at):
+        return "Finish or cancel your pending photo before editing a saved meal."
 
     log = session.scalar(
         select(NutritionLog)
@@ -2334,6 +2641,8 @@ def _handle_nutrition_message(
     user_id: UUID,
     chat_id: str,
     extraction: NutritionExtraction,
+    *,
+    created_at: datetime | None = None,
 ) -> None:
     if extraction.status == "not_meal":
         _add_text_outbox(
@@ -2374,6 +2683,21 @@ def _handle_nutrition_message(
         )
         return
 
+    photo_setup = session.scalar(
+        select(NutritionPhotoSetup)
+        .where(NutritionPhotoSetup.user_id == user_id)
+        .with_for_update()
+    )
+    if photo_setup is not None:
+        if _is_expired(photo_setup.expires_at):
+            session.delete(photo_setup)
+        else:
+            _add_text_outbox(
+                session, user_id, chat_id,
+                "Finish the pending photo with /photo or discard it with /cancelphoto first.",
+            )
+            return
+
     assert extraction.description is not None
     assert extraction.calories is not None
     assert extraction.protein_grams is not None
@@ -2390,6 +2714,8 @@ def _handle_nutrition_message(
         fiber_grams=extraction.fiber_grams,
         expires_at=datetime.now(UTC) + WORKOUT_DRAFT_TTL,
     )
+    if created_at is not None:
+        draft.created_at = created_at
     session.add(draft)
     session.flush()
     _add_text_outbox(
@@ -3201,9 +3527,15 @@ class OutboxWorker(Worker):
     def run_maintenance_tasks(self) -> None:
         super().run_maintenance_tasks()
         try:
+            with get_session_factory()() as session, session.begin():
+                session.execute(
+                    delete(NutritionPhotoSetup).where(
+                        NutritionPhotoSetup.expires_at <= datetime.now(UTC)
+                    )
+                )
             _deliver_pending_outbox_messages()
         except SQLAlchemyError as exc:
-            logger.error("Telegram outbox sweep failed (%s)", type(exc).__name__)
+            logger.error("Worker maintenance failed (%s)", type(exc).__name__)
 
 
 def run_worker() -> None:

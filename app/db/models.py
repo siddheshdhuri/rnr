@@ -169,6 +169,21 @@ class NutritionGoalSetup(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class NutritionPhotoSetup(Base):
+    __tablename__ = "nutrition_photo_setups"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_nutrition_photo_setups_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    description: Mapped[str] = mapped_column(String(1000))
+    caption: Mapped[str | None] = mapped_column(String(1024))
+    answers: Mapped[list[str]] = mapped_column(JSON)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class PhotoExtraction(Base):
     __tablename__ = "photo_extractions"
 

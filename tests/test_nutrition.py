@@ -14,9 +14,10 @@ from sqlalchemy.orm import sessionmaker
 from app.adapters.llm import (
     NutritionExtractionError,
     correct_nutrition,
+    describe_meal_photo,
     extract_nutrition,
 )
-from app.core.nutrition import NutritionExtraction, nutrition_preview
+from app.core.nutrition import NutritionExtraction, PhotoMealObservation, nutrition_preview
 from app.db.models import (
     AgentJob,
     Base,
@@ -25,6 +26,7 @@ from app.db.models import (
     NutritionDraft,
     NutritionGoal,
     NutritionLog,
+    NutritionPhotoSetup,
     OutboxMessage,
     UserProfile,
 )
@@ -150,6 +152,61 @@ class NutritionExtractionTests(unittest.TestCase):
             with self.assertRaises(NutritionExtractionError):
                 extract_nutrition("a bowl of oatmeal")
 
+    def test_photo_analysis_uses_digitalocean_vision_and_validates_response(self) -> None:
+        settings = SimpleNamespace(
+            vision_api_key=SecretStr("test-model-key"),
+            vision_model="test-vision-model",
+        )
+        response = httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": '{"status":"food","description":"possibly rice"}'}}
+                ]
+            },
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=response) as post,
+        ):
+            result = describe_meal_photo(b"\xff\xd8\xfftest", "image/jpeg", "lunch")
+        self.assertEqual(result.description, "possibly rice")
+        self.assertEqual(post.call_args.args[0], "https://inference.do-ai.run/v1/chat/completions")
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["model"], "test-vision-model")
+        self.assertTrue(
+            payload["messages"][1]["content"][1]["image_url"]["url"].startswith(
+                "data:image/jpeg;base64,"
+            )
+        )
+
+        invalid = httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"status":"food"}'}}]}
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=invalid),
+            self.assertRaises(NutritionExtractionError),
+        ):
+            describe_meal_photo(b"test", "image/jpeg", None)
+
+    def test_photo_analysis_failure_does_not_expose_key_or_request(self) -> None:
+        settings = SimpleNamespace(
+            vision_api_key=SecretStr("private-model-key"),
+            vision_model="test-vision-model",
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch(
+                "app.adapters.llm.httpx.post",
+                side_effect=httpx.ConnectError("private-model-key private photo"),
+            ),
+            self.assertRaises(NutritionExtractionError) as raised,
+        ):
+            describe_meal_photo(b"photo bytes", "image/jpeg", "private caption")
+        self.assertNotIn("private-model-key", str(raised.exception))
+        self.assertNotIn("private photo", str(raised.exception))
+
 
 class NutritionWorkerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -257,6 +314,245 @@ class NutritionWorkerTests(unittest.TestCase):
                 "data": data,
             }
         }
+
+    def test_photo_requires_clarification_preview_and_confirmation(self) -> None:
+        photo = {
+            "message": {
+                "from": {"id": 456},
+                "chat": {"id": 789, "type": "private"},
+                "photo": [{"file_id": "small"}, {"file_id": "large"}],
+                "caption": "lunch",
+            }
+        }
+        photo_job = self._create_job(photo, "301")
+        settings = SimpleNamespace(vision_api_key=SecretStr("key"), vision_model="vision")
+        with (
+            patch("app.worker.get_settings", return_value=settings),
+            patch("app.worker.download_photo", return_value=(b"image", "image/jpeg")) as download,
+            patch(
+                "app.worker.describe_meal_photo",
+                return_value=PhotoMealObservation(status="food", description="possibly rice and chicken"),
+            ) as describe,
+            patch("app.worker.send_message", return_value="301"),
+        ):
+            process_inbound_event(photo_job)
+        download.assert_called_once_with("large")
+        describe.assert_called_once_with(b"image", "image/jpeg", "lunch")
+        with self.session_factory() as session:
+            setup = session.scalar(select(NutritionPhotoSetup))
+            assert setup is not None
+            photo_created_at = setup.created_at
+            self.assertEqual(setup.answers, [])
+            self.assertIsNone(session.scalar(select(NutritionDraft)))
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+            prompt = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "301"
+            )
+        self.assertIn("confirm or correct", prompt)
+        self.assertIn("I won't estimate portions from the photo alone", prompt)
+
+        unclear_job = self._create_job(self._meal_payload("302", "/photo yes, rice"), "302")
+        with (
+            patch(
+                "app.worker.extract_photo_nutrition",
+                return_value=NutritionExtraction(status="needs_clarification"),
+            ) as extract,
+            patch("app.worker.send_message", return_value="302"),
+        ):
+            process_inbound_event(unclear_job)
+        extract.assert_called_once_with("possibly rice and chicken", "lunch", ["yes, rice"])
+        with self.session_factory() as session:
+            setup = session.scalar(select(NutritionPhotoSetup))
+            assert setup is not None
+            self.assertEqual(setup.answers, ["yes, rice"])
+            self.assertIsNone(session.scalar(select(NutritionDraft)))
+
+        details_job = self._create_job(
+            self._meal_payload("303", "/photo 1 cup rice and 150 g grilled chicken"),
+            "303",
+        )
+        with (
+            patch("app.worker.extract_photo_nutrition", return_value=_meal()) as extract,
+            patch("app.worker.send_message", return_value="303"),
+        ):
+            process_inbound_event(details_job)
+        extract.assert_called_once_with(
+            "possibly rice and chicken", "lunch",
+            ["yes, rice", "1 cup rice and 150 g grilled chicken"],
+        )
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(NutritionPhotoSetup)))
+            draft = session.scalar(select(NutritionDraft))
+            assert draft is not None
+            self.assertEqual(draft.created_at, photo_created_at)
+            draft_id = draft.id
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+            preview = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "303"
+            )
+        self.assertIn("Meal estimate", preview)
+        self.assertIn("Nothing is saved until you confirm", preview)
+
+        for event_id in ("304", "305"):
+            callback = self._create_job(
+                self._callback_payload(f"confirm-photo-{event_id}", f"nutrition:confirm:{draft_id}"),
+                event_id,
+            )
+            with (
+                patch("app.worker.answer_callback_query"),
+                patch("app.worker.remove_inline_keyboard"),
+            ):
+                process_inbound_event(callback)
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 1)
+            log = session.scalar(select(NutritionLog))
+            assert log is not None
+            self.assertEqual(log.consumed_at, photo_created_at)
+
+    def test_photo_failure_private_only_and_pending_meal_conflicts(self) -> None:
+        settings = SimpleNamespace(vision_api_key=SecretStr("key"), vision_model="vision")
+        group_photo = {
+            "message": {
+                "from": {"id": 456},
+                "chat": {"id": -100, "type": "group"},
+                "photo": [{"file_id": "group-photo"}],
+            }
+        }
+        job = self._create_job(group_photo, "306")
+        with (
+            patch("app.worker.download_photo") as download,
+            patch("app.worker.describe_meal_photo") as describe,
+            patch("app.worker.send_message", return_value="306"),
+        ):
+            process_inbound_event(job)
+        download.assert_not_called()
+        describe.assert_not_called()
+        with self.session_factory() as session:
+            reply = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "306"
+            )
+        self.assertIn("private chat", reply)
+
+        private_photo = {
+            "message": {
+                "from": {"id": 456},
+                "chat": {"id": 789, "type": "private"},
+                "photo": [{"file_id": "bad-photo"}],
+            }
+        }
+        job = self._create_job(private_photo, "307")
+        with (
+            patch("app.worker.get_settings", return_value=settings),
+            patch("app.worker.download_photo", side_effect=NutritionExtractionError("failed")),
+            patch("app.worker.send_message", return_value="307"),
+        ):
+            process_inbound_event(job)
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(NutritionPhotoSetup)))
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+
+        user_id = self._user_id()
+        with self.session_factory() as session, session.begin():
+            session.add(
+                NutritionDraft(
+                    user_id=user_id, description="existing", calories=100,
+                    protein_grams=5, carbohydrates_grams=5, fat_grams=5, fiber_grams=1,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                )
+            )
+        job = self._create_job(private_photo, "308")
+        with (
+            patch("app.worker.get_settings", return_value=settings),
+            patch("app.worker.download_photo") as download,
+            patch("app.worker.send_message", return_value="308"),
+        ):
+            process_inbound_event(job)
+        download.assert_not_called()
+        with self.session_factory() as session:
+            reply = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "308"
+            )
+        self.assertIn("Finish or cancel", reply)
+
+    def test_photo_clarification_expires_or_can_be_canceled(self) -> None:
+        user_id = self._user_id()
+        for event_id, expiry, command in (
+            ("309", datetime.now(UTC) - timedelta(minutes=1), "/photo 100g rice"),
+            ("310", datetime.now(UTC) + timedelta(minutes=10), "/cancelphoto"),
+        ):
+            with self.session_factory() as session, session.begin():
+                session.add(
+                    NutritionPhotoSetup(
+                        user_id=user_id,
+                        description="possibly rice",
+                        answers=[],
+                        expires_at=expiry,
+                    )
+                )
+            job = self._create_job(self._meal_payload(event_id, command), event_id)
+            with (
+                patch("app.worker.extract_photo_nutrition") as extract,
+                patch("app.worker.send_message", return_value=event_id),
+            ):
+                process_inbound_event(job)
+            extract.assert_not_called()
+            with self.session_factory() as session:
+                self.assertIsNone(session.scalar(select(NutritionPhotoSetup)))
+                self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+                reply = next(
+                    item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                    if item.provider_message_id == event_id
+                )
+            self.assertIn("expired" if event_id == "309" else "canceled", reply)
+
+    def test_unconfigured_or_unclear_photo_does_not_create_clarification(self) -> None:
+        payload = {
+            "message": {
+                "from": {"id": 456},
+                "chat": {"id": 789, "type": "private"},
+                "photo": [{"file_id": "photo"}],
+            }
+        }
+        unconfigured = self._create_job(payload, "311")
+        with (
+            patch(
+                "app.worker.get_settings",
+                return_value=SimpleNamespace(vision_api_key=None, vision_model=None),
+            ),
+            patch("app.worker.download_photo") as download,
+            patch("app.worker.send_message", return_value="311"),
+        ):
+            process_inbound_event(unconfigured)
+        download.assert_not_called()
+
+        unclear = self._create_job(payload, "312")
+        with (
+            patch(
+                "app.worker.get_settings",
+                return_value=SimpleNamespace(
+                    vision_api_key=SecretStr("key"), vision_model="vision"
+                ),
+            ),
+            patch("app.worker.download_photo", return_value=(b"image", "image/jpeg")),
+            patch(
+                "app.worker.describe_meal_photo",
+                return_value=PhotoMealObservation(status="unclear"),
+            ),
+            patch("app.worker.send_message", return_value="312"),
+        ):
+            process_inbound_event(unclear)
+        with self.session_factory() as session:
+            self.assertIsNone(session.scalar(select(NutritionPhotoSetup)))
+            self.assertIsNone(session.scalar(select(NutritionDraft)))
+            response = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "312"
+            )
+        self.assertIn("couldn't identify the food clearly", response)
 
     def test_meal_requires_confirmation_and_repeated_taps_only_save_once(self) -> None:
         meal = _meal()

@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     llm_agent_endpoint: str | None = None
     llm_model: str | None = None
     vision_api_key: SecretStr | None = None
+    vision_model: str | None = None
 
 
 @lru_cache

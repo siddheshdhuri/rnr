@@ -1,3 +1,6 @@
+import logging
+import re
+
 import httpx
 
 from app.core.config import get_settings
@@ -5,6 +8,26 @@ from app.core.config import get_settings
 
 class TelegramDeliveryError(RuntimeError):
     pass
+
+
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+
+
+class _TelegramURLFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = re.sub(
+            r"(https://api\.telegram\.org/(?:file/)?bot)[^/\s]+",
+            r"\1[redacted]",
+            message,
+        )
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+logging.getLogger("httpx").addFilter(_TelegramURLFilter())
 
 
 def _call_telegram(method: str, payload: dict[str, object]) -> dict[str, object]:
@@ -66,3 +89,57 @@ def remove_inline_keyboard(chat_id: str, message_id: int) -> None:
             "reply_markup": {"inline_keyboard": []},
         },
     )
+
+
+def download_photo(file_id: str) -> tuple[bytes, str]:
+    token = get_settings().telegram_bot_token
+    if token is None:
+        raise TelegramDeliveryError("Telegram bot token is not configured")
+    body = _call_telegram("getFile", {"file_id": file_id})
+    result = body.get("result")
+    if not isinstance(result, dict):
+        raise TelegramDeliveryError("Telegram returned invalid photo information")
+    file_path = result.get("file_path")
+    file_size = result.get("file_size")
+    if (
+        not isinstance(file_path, str)
+        or not re.fullmatch(r"[A-Za-z0-9_./-]+", file_path)
+        or file_path.startswith("/")
+        or any(part in ("", ".", "..") for part in file_path.split("/"))
+        or (
+            file_size is not None
+            and (
+                isinstance(file_size, bool)
+                or not isinstance(file_size, int)
+                or not 0 <= file_size <= MAX_PHOTO_BYTES
+            )
+        )
+    ):
+        raise TelegramDeliveryError("Telegram photo is invalid or too large")
+
+    data = bytearray()
+    try:
+        with httpx.stream(
+            "GET",
+            f"https://api.telegram.org/file/bot{token.get_secret_value()}/{file_path}",
+            timeout=30,
+            follow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                if len(data) + len(chunk) > MAX_PHOTO_BYTES:
+                    raise TelegramDeliveryError("Telegram photo is too large")
+                data.extend(chunk)
+    except httpx.HTTPError:
+        raise TelegramDeliveryError("Telegram photo download failed") from None
+
+    content = bytes(data)
+    if content.startswith(b"\xff\xd8\xff"):
+        mime_type = "image/jpeg"
+    elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime_type = "image/png"
+    elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        mime_type = "image/webp"
+    else:
+        raise TelegramDeliveryError("Telegram photo format is not supported")
+    return content, mime_type
