@@ -16,6 +16,7 @@ from app.adapters.llm import (
     correct_nutrition,
     describe_meal_photo,
     extract_nutrition,
+    extract_photo_nutrition,
 )
 from app.core.nutrition import NutritionExtraction, PhotoMealObservation, nutrition_preview
 from app.db.models import (
@@ -47,6 +48,26 @@ def _meal(
             "carbohydrates_grams": 30,
             "fat_grams": 15,
             "fiber_grams": 5,
+        }
+    )
+
+
+def _photo_meal(
+    amount: str = "150 g", preparation: str = "grilled", calories: int = 450
+) -> NutritionExtraction:
+    return NutritionExtraction.model_validate(
+        {
+            "status": "meal",
+            "description": "chicken and rice",
+            "calories": calories,
+            "protein_grams": 40,
+            "carbohydrates_grams": 45,
+            "fat_grams": 8,
+            "fiber_grams": 1,
+            "ingredients": [
+                {"name": "chicken", "amount": amount, "preparation": preparation},
+                {"name": "rice", "amount": "1 cup", "preparation": None},
+            ],
         }
     )
 
@@ -206,6 +227,38 @@ class NutritionExtractionTests(unittest.TestCase):
             describe_meal_photo(b"photo bytes", "image/jpeg", "private caption")
         self.assertNotIn("private-model-key", str(raised.exception))
         self.assertNotIn("private photo", str(raised.exception))
+
+    def test_photo_and_corrections_require_reviewable_ingredients(self) -> None:
+        settings = SimpleNamespace(
+            llm_api_key=SecretStr("key"), llm_agent_endpoint="https://agent.example"
+        )
+        response = httpx.Response(
+            200, json={"choices": [{"message": {"content": _photo_meal().model_dump_json()}}]}
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=response) as post,
+        ):
+            meal = extract_photo_nutrition("chicken and rice", None, ["150 g chicken"])
+            self.assertEqual(meal.ingredients[0].amount if meal.ingredients else None, "150 g")
+            correct_nutrition("make chicken 200 g", meal)
+            correction = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"])
+            self.assertEqual(correction["current_meal"]["ingredients"][0]["amount"], "150 g")
+
+        missing = httpx.Response(
+            200, json={"choices": [{"message": {"content": _meal().model_dump_json()}}]}
+        )
+        with (
+            patch("app.adapters.llm.get_settings", return_value=settings),
+            patch("app.adapters.llm.httpx.post", return_value=missing),
+        ):
+            with self.assertRaises(NutritionExtractionError):
+                extract_photo_nutrition("chicken", None, ["150 g chicken"])
+            with self.assertRaises(NutritionExtractionError):
+                correct_nutrition("change chicken", _photo_meal())
+
+        with self.assertRaises(ValidationError):
+            _photo_meal(amount=" ")
 
 
 class NutritionWorkerTests(unittest.TestCase):
@@ -373,7 +426,7 @@ class NutritionWorkerTests(unittest.TestCase):
             "303",
         )
         with (
-            patch("app.worker.extract_photo_nutrition", return_value=_meal()) as extract,
+            patch("app.worker.extract_photo_nutrition", return_value=_photo_meal()) as extract,
             patch("app.worker.send_message", return_value="303"),
         ):
             process_inbound_event(details_job)
@@ -394,10 +447,74 @@ class NutritionWorkerTests(unittest.TestCase):
             )
         self.assertIn("Meal estimate", preview)
         self.assertIn("Nothing is saved until you confirm", preview)
+        self.assertIn("150 g chicken (grilled)", preview)
+        self.assertIn("1 cup rice (preparation not specified)", preview)
+
+        for event_id, outcome in (
+            ("315", NutritionExtraction(status="needs_clarification")),
+            ("316", NutritionExtractionError("invalid review")),
+        ):
+            job = self._create_job(
+                self._meal_payload(event_id, "/meal change the chicken"), event_id
+            )
+            correction = (
+                patch("app.worker.correct_nutrition", side_effect=outcome)
+                if isinstance(outcome, Exception)
+                else patch("app.worker.correct_nutrition", return_value=outcome)
+            )
+            with correction, patch("app.worker.send_message", return_value=event_id):
+                process_inbound_event(job)
+            with self.session_factory() as session:
+                draft = session.get(NutritionDraft, draft_id)
+                assert draft is not None
+                self.assertEqual(draft.ingredients[0]["amount"], "150 g")
+                self.assertEqual(draft.calories, 450)
+                self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+
+        correction_job = self._create_job(
+            self._meal_payload("313", "/meal chicken was 200 g and baked"), "313"
+        )
+        updated = _photo_meal("200 g", "baked", 500)
+        with (
+            patch("app.worker.correct_nutrition", return_value=updated) as correct,
+            patch("app.worker.send_message", return_value="313"),
+        ):
+            process_inbound_event(correction_job)
+        current = correct.call_args.args[1]
+        self.assertEqual(current.ingredients[0].amount, "150 g")
+        with self.session_factory() as session:
+            draft = session.scalar(select(NutritionDraft))
+            assert draft is not None
+            self.assertNotEqual(draft.id, draft_id)
+            new_draft_id = draft.id
+            self.assertEqual(draft.ingredients[0]["amount"], "200 g")
+            self.assertEqual(draft.calories, 500)
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+            preview = next(
+                item.payload["text"] for item in session.scalars(select(OutboxMessage))
+                if item.provider_message_id == "313"
+            )
+        self.assertIn("200 g chicken (baked)", preview)
+        self.assertIn("Calories: ~500 kcal", preview)
+
+        stale = self._create_job(
+            self._callback_payload("old-photo-confirm", f"nutrition:confirm:{draft_id}"),
+            "314",
+        )
+        with (
+            patch("app.worker.answer_callback_query"),
+            patch("app.worker.remove_inline_keyboard"),
+        ):
+            process_inbound_event(stale)
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count(NutritionLog.id))), 0)
+            self.assertIsNotNone(session.get(NutritionDraft, new_draft_id))
 
         for event_id in ("304", "305"):
             callback = self._create_job(
-                self._callback_payload(f"confirm-photo-{event_id}", f"nutrition:confirm:{draft_id}"),
+                self._callback_payload(
+                    f"confirm-photo-{event_id}", f"nutrition:confirm:{new_draft_id}"
+                ),
                 event_id,
             )
             with (
@@ -410,6 +527,8 @@ class NutritionWorkerTests(unittest.TestCase):
             log = session.scalar(select(NutritionLog))
             assert log is not None
             self.assertEqual(log.consumed_at, photo_created_at)
+            self.assertEqual(log.description, "200 g chicken, baked; 1 cup rice")
+            self.assertEqual(log.calories, 500)
 
     def test_photo_failure_private_only_and_pending_meal_conflicts(self) -> None:
         settings = SimpleNamespace(vision_api_key=SecretStr("key"), vision_model="vision")

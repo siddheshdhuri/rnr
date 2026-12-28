@@ -20,6 +20,14 @@ class PhotoMealObservation(BaseModel):
         return self
 
 
+class MealIngredient(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=80)
+    amount: str = Field(min_length=1, max_length=80)
+    preparation: str | None = Field(default=None, min_length=1, max_length=80)
+
+
 class NutritionExtraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -38,6 +46,7 @@ class NutritionExtraction(BaseModel):
     fiber_grams: float | None = Field(
         default=None, strict=True, ge=0, le=2000, allow_inf_nan=False
     )
+    ingredients: list[MealIngredient] | None = Field(default=None, min_length=1, max_length=10)
 
     @model_validator(mode="after")
     def validate_estimates(self) -> "NutritionExtraction":
@@ -53,11 +62,21 @@ class NutritionExtraction(BaseModel):
             self.description = self.description.strip()
             if not self.description:
                 raise ValueError("A meal description cannot be blank")
+            if self.ingredients:
+                details = "; ".join(_ingredient_description(item) for item in self.ingredients)
+                if len(details) > 1000:
+                    raise ValueError("Ingredient details are too long")
+                self.description = details
         elif self.description is not None or any(
             value is not None for value in (*values, self.fiber_grams)
-        ):
+        ) or self.ingredients is not None:
             raise ValueError("Non-meal responses cannot include estimates")
         return self
+
+
+def _ingredient_description(ingredient: MealIngredient) -> str:
+    preparation = f", {ingredient.preparation}" if ingredient.preparation else ""
+    return f"{ingredient.amount} {ingredient.name}{preparation}"
 
 
 def nutrition_preview(
@@ -83,9 +102,23 @@ def nutrition_preview(
         if editing_saved
         else "Nothing is saved until you confirm."
     )
+    if extraction.ingredients:
+        details = "\n".join(
+            f"- {item.amount} {item.name} "
+            f"({item.preparation or 'preparation not specified'})"
+            for item in extraction.ingredients
+        )
+        meal_details = f"Ingredients and portions to review:\n{details}\n\n"
+        correction_note = (
+            "To change an ingredient, amount, or preparation and recalculate, "
+            "send /meal followed by your correction."
+        )
+    else:
+        meal_details = f"{extraction.description}\n"
+        correction_note = "Send /meal followed by a correction to update this preview."
     return (
         f"{heading} (approximate):\n"
-        f"{extraction.description}\n"
+        f"{meal_details}"
         f"Calories: ~{extraction.calories} kcal\n"
         f"Protein: ~{extraction.protein_grams:g} g\n"
         f"Carbohydrates: ~{extraction.carbohydrates_grams:g} g\n"
@@ -93,5 +126,5 @@ def nutrition_preview(
         f"Fiber: {fiber}\n\n"
         "These are estimates, not exact measurements. "
         f"{confirmation_note} "
-        "Send /meal followed by a correction to update this preview."
+        f"{correction_note}"
     )

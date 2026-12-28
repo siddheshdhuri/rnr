@@ -2292,6 +2292,7 @@ def _nutrition_extraction(draft: NutritionDraft) -> NutritionExtraction:
             "carbohydrates_grams": draft.carbohydrates_grams,
             "fat_grams": draft.fat_grams,
             "fiber_grams": draft.fiber_grams,
+            "ingredients": draft.ingredients,
         }
     )
 
@@ -2712,6 +2713,10 @@ def _handle_nutrition_message(
         carbohydrates_grams=extraction.carbohydrates_grams,
         fat_grams=extraction.fat_grams,
         fiber_grams=extraction.fiber_grams,
+        ingredients=(
+            [item.model_dump(mode="json") for item in extraction.ingredients]
+            if extraction.ingredients else None
+        ),
         expires_at=datetime.now(UTC) + WORKOUT_DRAFT_TTL,
     )
     if created_at is not None:
@@ -2792,6 +2797,10 @@ def _handle_nutrition_correction(
             carbohydrates_grams=extraction.carbohydrates_grams,
             fat_grams=extraction.fat_grams,
             fiber_grams=extraction.fiber_grams,
+            ingredients=(
+                [item.model_dump(mode="json") for item in extraction.ingredients]
+                if extraction.ingredients else None
+            ),
             created_at=draft.created_at,
             expires_at=draft.expires_at,
         )

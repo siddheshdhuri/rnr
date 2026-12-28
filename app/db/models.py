@@ -105,6 +105,7 @@ class NutritionDraft(Base):
     carbohydrates_grams: Mapped[float]
     fat_grams: Mapped[float]
     fiber_grams: Mapped[float | None]
+    ingredients: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

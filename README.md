@@ -40,11 +40,16 @@ With photo analysis configured, send a meal photo in a private chat. The
 worker sends it to DigitalOcean serverless inference, shows a tentative food
 identification, and asks the user to confirm the food and provide portions and
 preparation using `/photo <details>`. It asks again if details remain unclear,
-then shows the usual approximate meal preview; nothing is logged until
-confirmation. `/cancelphoto` abandons the clarification. Photo requests expire
+then shows an approximate estimate with an ingredient, portion, and preparation
+review. Send `/meal <correction>` to change the ingredients, amounts, or
+preparation and recalculate; review the new estimate before confirming. Nothing
+is logged until confirmation. `/cancelphoto` abandons the clarification. Photo requests expire
 after 30 minutes. Images are held in memory during processing, not saved by
 RNR; the temporary description, caption, and clarification answers are stored
-in PostgreSQL and removed on expiry or completion. Telegram update metadata,
+in PostgreSQL and removed on expiry or completion. Ingredient review details are
+also kept in the temporary meal draft until confirmation, cancellation, or
+expiry. The confirmed meal description retains the ingredient details.
+Telegram update metadata,
 including captions and file IDs, remains in inbound events. DigitalOcean and
 Telegram may retain data under their own policies.
 The private-chat `/nutritionweek` command shows the last seven local calendar
@@ -140,7 +145,8 @@ Workout confirmation/edit drafts, nutrition confirmation drafts, fiber
 tracking, live workout sessions, nutrition goals, and photo clarification require Alembic revisions
 `0003_workout_edit_drafts`, `0004_nutrition_drafts`, `0005_nutrition_fiber`,
 `0006_live_workout_sessions`, `0007_nutrition_goals`,
-`0008_nutrition_log_edits`, and `0009_nutrition_photo_setup`. Run
+`0008_nutrition_log_edits`, `0009_nutrition_photo_setup`, and
+`0010_nutrition_ingredients`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 
