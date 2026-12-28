@@ -72,6 +72,8 @@ class ActiveWorkoutSession(Base):
     user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
     exercises: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     current_exercise: Mapped[str | None] = mapped_column(String(80))
+    routine_plan: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -88,6 +90,32 @@ class WorkoutSet(Base):
     weight: Mapped[float | None]
     weight_unit: Mapped[str | None] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class WorkoutRoutine(Base):
+    __tablename__ = "workout_routines"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name_key", name="uq_workout_routines_user_name"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    name: Mapped[str] = mapped_column(String(60))
+    name_key: Mapped[str] = mapped_column(String(120))
+    exercises: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class WorkoutRoutineSetup(Base):
+    __tablename__ = "workout_routine_setups"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_workout_routine_setups_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    workout_id: Mapped[UUID] = mapped_column(ForeignKey("workout_sessions.id", ondelete="CASCADE"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class NutritionDraft(Base):

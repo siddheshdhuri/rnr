@@ -19,6 +19,23 @@ command shows recent confirmed sessions and their set details. The private-chat
 compares them with the preceding seven days, and includes a text chart of workouts
 per day, exercise-level set/rep/weight ranges, and conservative upper/lower body
 set totals. Unrecognized exercise names are listed as unclassified.
+Use `/routines` in a private chat to browse, start, or delete reusable workout
+routines. Create one with, for example,
+`/newroutine Upper body | Bench press: 3 x 8 @ 60 kg; Row: 3 x 10 @ 40 kg`.
+Use `bodyweight` instead of a weight where appropriate; kg and lb are supported.
+Alternatively, select Save routine in `/workouts` and name the selected confirmed
+workout with `/saveroutine <name>` within 30 minutes. `/cancelroutine` cancels
+that selection. Routines are limited to eight distinct exercises and 30 sets.
+
+Starting a routine creates an independent live-session copy. Select an exercise,
+then record its next set as planned, skip it, or log actual values using
+`/set 8 100kg` (or a natural-language message). Extra sets are allowed.
+To correct a completed set of the selected exercise, use `/editset 1 8 90kg`
+(set number, reps, weight). `/session` reopens the current routine view. Only
+completed sets appear in the final `/endworkout` preview, which still requires
+confirmation. Session edits do not change the saved routine. Live sessions
+expire after eight hours of inactivity; deleting a routine does not delete a
+running copy or past workouts.
 `/meal <food and amount>` requests approximate calories and macros from the configured LLM
 adapter, then presents a Confirm/Cancel preview before saving. Ambiguous portions
 ask for clarification; users can correct a pending preview with another `/meal`
@@ -160,7 +177,8 @@ tracking, live workout sessions, nutrition goals, and photo clarification requir
 `0003_workout_edit_drafts`, `0004_nutrition_drafts`, `0005_nutrition_fiber`,
 `0006_live_workout_sessions`, `0007_nutrition_goals`,
 `0008_nutrition_log_edits`, `0009_nutrition_photo_setup`,
-`0010_nutrition_ingredients`, and `0011_reusable_meals`. Run
+`0010_nutrition_ingredients`, `0011_reusable_meals`, and
+`0012_workout_routines`. Run
 `alembic upgrade head` against the production database before deploying worker
 code that uses these draft tables.
 
