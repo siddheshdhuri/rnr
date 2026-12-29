@@ -156,6 +156,41 @@ the existing agent endpoint and its key; keep `VISION_API_KEY` encrypted.
 Photo analysis incurs separate inference costs. Cardio and fasting
 remain subsequent MVP work.
 
+### Telegram Mini App
+
+A read-only Mini App in `webapp/` shows today's meals and progress against the
+current targets. The API serves the built files at `/app/`. It calls
+`/api/nutrition/day`, which authenticates each request by verifying the
+signature on Telegram's `initData` (valid for 24 hours) for the bot identified
+by `TELEGRAM_BOT_ID`. The bot token is not needed. Users must already have
+messaged an RNR bot backed by the same database; the app never creates profiles.
+
+To try it with a separate test bot:
+
+1. Create the bot with @BotFather and set `TELEGRAM_BOT_ID` in `.env` to the
+   number before the colon in its token.
+2. Build the frontend (Node 22.12 or later) and start the API. Redis and the
+   worker are not needed to view the app.
+
+   ```sh
+   pip install -r requirements.txt
+   (cd webapp && npm ci && npm run build)
+   uvicorn app.main:app --port 8080
+   ```
+
+3. Expose the port over HTTPS, for example
+   `cloudflared tunnel --url http://localhost:8080`. This makes the whole local
+   API reachable from the internet, so stop the tunnel when finished.
+4. In @BotFather, send `/setmenubutton`, choose the test bot, and enter
+   `https://<tunnel-host>/app/`.
+
+Data comes from the database in `DATABASE_URL`. Your Telegram user ID is the
+same for every bot, so the test bot shows whatever that database holds for you.
+
+In production, set `TELEGRAM_BOT_ID` on the App Platform `api` component to the
+production bot's ID, then point its menu button at
+`https://<app-name>.ondigitalocean.app/app/`. Without it, `/api` returns `503`.
+
 ### DigitalOcean App Platform
 
 `app.yaml` defines separate API `services` and `workers` components and points

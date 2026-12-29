@@ -39,6 +39,9 @@ from app.core.nutrition_goals import (
     calculate_nutrition_targets,
     goal_label,
 )
+from app.core.reports import nutrition_day
+from app.core.reports import nutrition_day_bounds as _nutrition_day_bounds
+from app.core.reports import user_timezone as _user_timezone
 from app.core.routines import ActiveRoutine, build_active_routine, parse_routine, parse_set
 from app.core.workout import (
     ExerciseDraft,
@@ -1604,22 +1607,7 @@ def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
         session, user_id
     )
     today = datetime.now(user_timezone).date()
-    day_start, day_end = _nutrition_day_bounds(today, user_timezone)
-
-    meals = list(
-        session.scalars(
-            select(NutritionLog)
-            .where(
-                NutritionLog.user_id == user_id,
-                NutritionLog.consumed_at >= day_start,
-                NutritionLog.consumed_at < day_end,
-            )
-            .order_by(NutritionLog.consumed_at, NutritionLog.created_at)
-        )
-    )
-    goal = session.scalar(
-        select(NutritionGoal).where(NutritionGoal.user_id == user_id)
-    )
+    meals, goal = nutrition_day(session, user_id, today, user_timezone)
     totals = {
         "calories": _nutrition_total(
             [meal.calories for meal in meals], "kcal"
@@ -1727,28 +1715,6 @@ def _nutrition_summary_reply(session: Session, user_id: UUID) -> str:
     if shown < len(meals):
         lines.append(f"{len(meals) - shown} meal(s) omitted to fit this message.")
     return "\n".join(lines)
-
-
-def _user_timezone(
-    session: Session, user_id: UUID
-) -> tuple[ZoneInfo, bool, bool]:
-    profile = session.get(UserProfile, user_id)
-    configured_timezone = profile.timezone if profile is not None else None
-    timezone_name = configured_timezone or "UTC"
-    try:
-        user_timezone = ZoneInfo(timezone_name)
-    except (ZoneInfoNotFoundError, ValueError):
-        logger.warning("Ignoring invalid saved timezone; using UTC")
-        return ZoneInfo("UTC"), False, True
-    return user_timezone, configured_timezone is not None, False
-
-
-def _nutrition_day_bounds(today: date, timezone: ZoneInfo) -> tuple[datetime, datetime]:
-    local_start = datetime.combine(today, datetime.min.time(), tzinfo=timezone)
-    local_end = datetime.combine(
-        today + timedelta(days=1), datetime.min.time(), tzinfo=timezone
-    )
-    return local_start.astimezone(UTC), local_end.astimezone(UTC)
 
 
 def _parse_meals_date(value: str) -> date | None:

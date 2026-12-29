@@ -1,0 +1,74 @@
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: var(--tg-theme-secondary-bg-color, #f1f1f5);
+  color: var(--tg-theme-text-color, #111);
+}
+
+main {
+  max-width: 32rem;
+  margin: 0 auto;
+  padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom));
+}
+
+h1,
+h2,
+p {
+  margin: 0 0 0.5rem;
+}
+
+h2 {
+  font-size: 1.1rem;
+  margin-top: 1.25rem;
+}
+
+p {
+  overflow-wrap: anywhere;
+}
+
+.card {
+  background: var(--tg-theme-section-bg-color, #fff);
+  border-radius: 12px;
+  padding: 1rem;
+  margin-top: 0.75rem;
+}
+
+.hint {
+  color: var(--tg-theme-hint-color, #707579);
+  font-size: 0.85rem;
+}
+
+.progress {
+  margin-bottom: 0.9rem;
+}
+
+.progress-label {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 0.35rem;
+}
+
+.track {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--tg-theme-secondary-bg-color, #e8e8ed);
+  overflow: hidden;
+}
+
+.fill {
+  height: 100%;
+  background: var(--tg-theme-button-color, #2481cc);
+}
+
+.fill.over {
+  background: var(--tg-theme-destructive-text-color, #d14e4e);
+}
+
+button {
+  border: 0;
+  border-radius: 8px;
+  padding: 0.6rem 1.2rem;
+  background: var(--tg-theme-button-color, #2481cc);
+  color: var(--tg-theme-button-text-color, #fff);
+  font: inherit;
+}
