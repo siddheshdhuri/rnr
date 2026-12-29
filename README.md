@@ -159,9 +159,12 @@ remain subsequent MVP work.
 ### Telegram Mini App
 
 A read-only Mini App in `webapp/` shows today's meals and progress against the
-current targets. The API serves the built files at `/app/`. It calls
-`/api/nutrition/day`, which authenticates each request by verifying the
-signature on Telegram's `initData` (valid for 24 hours) for the bot identified
+current targets, plus paginated confirmed workout history with exercise and
+set details. Dates use the user's configured timezone (UTC if unset); exercise
+order is alphabetical because the original exercise order is not stored. Workout
+dates use the saved time when a start time is unavailable. The API serves the
+built files at `/app/`. `/api/nutrition/day` and `/api/workouts` authenticate
+each request by verifying the signature on Telegram's `initData` (valid for 24 hours) for the bot identified
 by `TELEGRAM_BOT_ID`. The bot token is not needed. Users must already have
 messaged an RNR bot backed by the same database; the app never creates profiles.
 

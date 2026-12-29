@@ -11,6 +11,23 @@ main {
   padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom));
 }
 
+.navigation {
+  display: flex;
+  gap: 0.5rem;
+  max-width: 32rem;
+  margin: 0 auto;
+  padding: 1rem 1rem 0;
+}
+
+.navigation button {
+  flex: 1;
+}
+
+.navigation button[aria-pressed="false"] {
+  background: var(--tg-theme-section-bg-color, #fff);
+  color: var(--tg-theme-text-color, #111);
+}
+
 h1,
 h2,
 p {
@@ -71,4 +88,36 @@ button {
   background: var(--tg-theme-button-color, #2481cc);
   color: var(--tg-theme-button-text-color, #fff);
   font: inherit;
+}
+
+button:disabled {
+  opacity: 0.5;
+}
+
+.workout summary {
+  cursor: pointer;
+}
+
+.workout summary span {
+  display: block;
+  margin-top: 0.35rem;
+}
+
+.exercise h2 {
+  margin-top: 1rem;
+}
+
+.exercise ul {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.exercise li {
+  margin-top: 0.35rem;
+}
+
+.pagination {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 1rem;
 }

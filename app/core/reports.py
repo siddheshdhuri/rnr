@@ -5,10 +5,10 @@ from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.db.models import NutritionGoal, NutritionLog, UserProfile
+from app.db.models import NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet
 
 logger = logging.getLogger(__name__)
 
@@ -54,3 +54,30 @@ def nutrition_day(
         select(NutritionGoal).where(NutritionGoal.user_id == user_id)
     )
     return meals, goal
+
+
+def workout_history(
+    session: Session, user_id: UUID, offset: int, limit: int
+) -> tuple[list[WorkoutSession], list[WorkoutSet], bool]:
+    workout_date = func.coalesce(WorkoutSession.started_at, WorkoutSession.created_at)
+    workouts = list(
+        session.scalars(
+            select(WorkoutSession)
+            .where(WorkoutSession.user_id == user_id)
+            .order_by(workout_date.desc(), WorkoutSession.id.desc())
+            .offset(offset)
+            .limit(limit + 1)
+        )
+    )
+    has_more = len(workouts) > limit
+    workouts = workouts[:limit]
+    if not workouts:
+        return workouts, [], has_more
+    sets = list(
+        session.scalars(
+            select(WorkoutSet)
+            .where(WorkoutSet.session_id.in_([workout.id for workout in workouts]))
+            .order_by(WorkoutSet.exercise, WorkoutSet.set_number, WorkoutSet.id)
+        )
+    )
+    return workouts, sets, has_more
