@@ -121,3 +121,63 @@ button:disabled {
   justify-content: space-between;
   margin-top: 1rem;
 }
+
+.card-heading {
+  margin-top: 0;
+}
+
+select {
+  display: block;
+  width: 100%;
+  margin: 0.5rem 0 1rem;
+  padding: 0.6rem;
+  border: 1px solid var(--tg-theme-hint-color, #707579);
+  border-radius: 8px;
+  background: var(--tg-theme-section-bg-color, #fff);
+  color: var(--tg-theme-text-color, #111);
+  font: inherit;
+}
+
+.chart-scroll {
+  overflow-x: auto;
+}
+
+.chart {
+  display: block;
+  min-width: 100%;
+  color: var(--tg-theme-hint-color, #707579);
+  font-size: 11px;
+}
+
+.chart text {
+  fill: currentColor;
+}
+
+.chart-grid {
+  stroke: currentColor;
+  opacity: 0.3;
+}
+
+.chart-line {
+  fill: none;
+  stroke: var(--tg-theme-button-color, #2481cc);
+  stroke-width: 2;
+}
+
+.chart-point {
+  cursor: pointer;
+}
+
+.chart-hit {
+  fill: transparent;
+}
+
+.chart-dot {
+  fill: var(--tg-theme-button-color, #2481cc);
+}
+
+.chart-point[aria-pressed="true"] .chart-dot,
+.chart-point:focus .chart-dot {
+  stroke: var(--tg-theme-text-color, #111);
+  stroke-width: 2;
+}

@@ -1,13 +1,15 @@
 """Read queries shared by the Telegram bot replies and the Mini App API."""
 
 import logging
+import math
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.workout import normalize_weight_unit
 from app.db.models import NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,25 @@ def nutrition_day(
     return meals, goal
 
 
+def nutrition_history(
+    session: Session, user_id: UUID, today_start: datetime, offset: int, limit: int
+) -> tuple[list[NutritionLog], bool]:
+    logged_at = func.coalesce(NutritionLog.consumed_at, NutritionLog.created_at)
+    meals = list(
+        session.scalars(
+            select(NutritionLog)
+            .where(
+                NutritionLog.user_id == user_id,
+                or_(NutritionLog.consumed_at < today_start, NutritionLog.consumed_at.is_(None)),
+            )
+            .order_by(logged_at.desc(), NutritionLog.id.desc())
+            .offset(offset)
+            .limit(limit + 1)
+        )
+    )
+    return meals[:limit], len(meals) > limit
+
+
 def workout_history(
     session: Session, user_id: UUID, offset: int, limit: int
 ) -> tuple[list[WorkoutSession], list[WorkoutSet], bool]:
@@ -81,3 +102,67 @@ def workout_history(
         )
     )
     return workouts, sets, has_more
+
+
+def exercise_key(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def exercise_names(session: Session, user_id: UUID) -> dict[str, list[str]]:
+    names = session.scalars(
+        select(WorkoutSet.exercise)
+        .join(WorkoutSession, WorkoutSession.id == WorkoutSet.session_id)
+        .where(WorkoutSession.user_id == user_id)
+        .distinct()
+    )
+    grouped: dict[str, list[str]] = {}
+    for name in sorted(names, key=lambda value: (value.casefold(), value)):
+        key = exercise_key(name)
+        if key:
+            grouped.setdefault(key, []).append(name)
+    return grouped
+
+
+def exercise_progress(
+    session: Session, user_id: UUID, key: str
+) -> tuple[list[tuple[WorkoutSession, WorkoutSet, float]], int, int] | None:
+    matching_names = exercise_names(session, user_id).get(exercise_key(key))
+    if not matching_names:
+        return None
+
+    workout_date = func.coalesce(WorkoutSession.started_at, WorkoutSession.created_at)
+    rows = session.execute(
+        select(WorkoutSession, WorkoutSet)
+        .join(WorkoutSet, WorkoutSet.session_id == WorkoutSession.id)
+        .where(WorkoutSession.user_id == user_id, WorkoutSet.exercise.in_(matching_names))
+        .order_by(workout_date, WorkoutSession.id, WorkoutSet.set_number, WorkoutSet.id)
+    )
+    best: dict[UUID, tuple[WorkoutSession, WorkoutSet, float]] = {}
+    excluded_sessions: set[UUID] = set()
+    excluded_sets = 0
+    for workout, workout_set in rows:
+        weight = workout_set.weight
+        unit = normalize_weight_unit(workout_set.weight_unit or "")
+        if weight is None or not math.isfinite(weight) or weight < 0 or unit not in ("kg", "lb"):
+            excluded_sets += 1
+            excluded_sessions.add(workout.id)
+            continue
+        kilograms = weight if unit == "kg" else weight * 0.45359237
+        previous = best.get(workout.id)
+        score = (
+            kilograms,
+            workout_set.reps if workout_set.reps is not None else -1,
+            -workout_set.set_number,
+        )
+        if previous is None:
+            best[workout.id] = (workout, workout_set, kilograms)
+        else:
+            previous_set, previous_kg = previous[1], previous[2]
+            previous_score = (
+                previous_kg,
+                previous_set.reps if previous_set.reps is not None else -1,
+                -previous_set.set_number,
+            )
+            if score > previous_score:
+                best[workout.id] = (workout, workout_set, kilograms)
+    return list(best.values()), excluded_sets, len(excluded_sessions.difference(best))

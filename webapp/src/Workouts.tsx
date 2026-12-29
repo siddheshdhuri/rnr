@@ -1,17 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchWorkouts, type WorkoutHistory } from "./api";
-
-function formatDate(value: string, timezone: string) {
-  return new Date(value).toLocaleString(undefined, {
-    timeZone: timezone,
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
+import { formatDate } from "./dates";
+import { Progression } from "./Progression";
 
 export function Workouts() {
   const [offset, setOffset] = useState(0);
@@ -55,6 +45,8 @@ export function Workouts() {
         )}
       </header>
 
+      <Progression />
+      <h2>Session history</h2>
       {error && (
         <section className="card" role="alert">
           <p>{error}</p>

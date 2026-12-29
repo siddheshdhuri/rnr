@@ -14,6 +14,11 @@ export interface Nutrients {
   fiber_grams: number | null;
 }
 
+export interface NutritionMeal extends Nutrients {
+  id: string;
+  description: string | null;
+}
+
 export interface NutritionDay {
   date: string;
   timezone: string;
@@ -21,7 +26,14 @@ export interface NutritionDay {
   goal: (Nutrients & { label: string }) | null;
   totals: Nutrients;
   missing: Record<keyof Nutrients, number>;
-  meals: (Nutrients & { id: string; time: string; description: string | null })[];
+  meals: (NutritionMeal & { time: string })[];
+}
+
+export interface NutritionHistory {
+  timezone: string;
+  meals: (NutritionMeal & { logged_at: string; used_saved_time: boolean })[];
+  has_more: boolean;
+  page_size: number;
 }
 
 export interface WorkoutHistory {
@@ -47,6 +59,27 @@ export interface WorkoutHistory {
   }[];
 }
 
+export interface ExerciseOption {
+  key: string;
+  name: string;
+}
+
+export interface ExerciseProgress {
+  timezone: string;
+  timezone_configured: boolean;
+  excluded_sets: number;
+  sessions_without_valid_weight: number;
+  points: {
+    session_id: string;
+    logged_at: string;
+    used_saved_time: boolean;
+    weight_kg: number;
+    reps: number | null;
+    original_weight: number;
+    original_unit: string;
+  }[];
+}
+
 async function fetchApi<T>(path: string, signal?: AbortSignal): Promise<T> {
   const initData = window.Telegram?.WebApp.initData;
   if (!initData) {
@@ -67,6 +100,19 @@ export function fetchToday(): Promise<NutritionDay> {
   return fetchApi<NutritionDay>("/api/nutrition/day");
 }
 
+export function fetchNutritionHistory(offset: number, signal: AbortSignal): Promise<NutritionHistory> {
+  return fetchApi<NutritionHistory>(`/api/nutrition/history?offset=${offset}`, signal);
+}
+
 export function fetchWorkouts(offset: number, signal: AbortSignal): Promise<WorkoutHistory> {
   return fetchApi<WorkoutHistory>(`/api/workouts?offset=${offset}`, signal);
+}
+
+export function fetchExercises(signal: AbortSignal): Promise<{ exercises: ExerciseOption[] }> {
+  return fetchApi("/api/exercises", signal);
+}
+
+export function fetchExerciseProgress(exercise: string, signal: AbortSignal): Promise<ExerciseProgress> {
+  const query = new URLSearchParams({ exercise });
+  return fetchApi(`/api/exercises/progress?${query}`, signal);
 }

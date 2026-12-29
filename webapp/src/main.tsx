@@ -13,7 +13,7 @@ function App() {
   return (
     <>
       <nav className="navigation" aria-label="Sections">
-        <button aria-pressed={page === "today"} onClick={() => setPage("today")}>Today</button>
+        <button aria-pressed={page === "today"} onClick={() => setPage("today")}>Nutrition</button>
         <button aria-pressed={page === "workouts"} onClick={() => setPage("workouts")}>
           Workouts
         </button>

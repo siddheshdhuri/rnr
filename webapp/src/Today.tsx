@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { fetchToday, type Nutrients, type NutritionDay } from "./api";
+import {
+  fetchNutritionHistory, fetchToday, type Nutrients, type NutritionDay,
+  type NutritionHistory, type NutritionMeal,
+} from "./api";
+import { formatDate } from "./dates";
 
 const MACROS: [keyof Nutrients, string][] = [
   ["protein_grams", "Protein"],
@@ -9,6 +13,90 @@ const MACROS: [keyof Nutrients, string][] = [
 ];
 
 const amount = (value: number | null) => (value === null ? "–" : Math.round(value));
+
+function MealCard({ meal, when }: { meal: NutritionMeal; when: string }) {
+  return (
+    <article className="card">
+      <div className="progress-label">
+        <span className="hint">{when}</span>
+        <strong>{amount(meal.calories)} kcal</strong>
+      </div>
+      <p>{meal.description ?? "Meal details unavailable"}</p>
+      <p className="hint">
+        {MACROS.map(([nutrient, label]) => `${label} ${amount(meal[nutrient])} g`).join(" · ")}
+      </p>
+    </article>
+  );
+}
+
+function EarlierMeals() {
+  const [offset, setOffset] = useState(0);
+  const [refresh, setRefresh] = useState(0);
+  const [history, setHistory] = useState<NutritionHistory>();
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setHistory(undefined);
+    setError(undefined);
+    fetchNutritionHistory(offset, controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted) setHistory(result);
+      },
+      (reason: Error) => {
+        if (!controller.signal.aborted) setError(reason.message);
+      },
+    );
+    return () => controller.abort();
+  }, [offset, refresh]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") setRefresh((value) => value + 1);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
+  return (
+    <section aria-labelledby="meal-history-heading">
+      <h2 id="meal-history-heading">Earlier meals</h2>
+      {error && (
+        <div className="card" role="alert">
+          <p>{error}</p>
+          <button onClick={() => setRefresh((value) => value + 1)}>Try again</button>
+        </div>
+      )}
+      {!history && !error && <p className="hint">Loading…</p>}
+      {history && (
+        <>
+          {history.meals.length === 0 && (
+            <p className="hint">
+              {offset === 0 ? "No earlier meals saved." : "No more meals on this page."}
+            </p>
+          )}
+          {history.meals.map((meal) => (
+            <MealCard
+              key={meal.id}
+              meal={meal}
+              when={`${meal.used_saved_time ? "Saved " : ""}${formatDate(meal.logged_at, history.timezone)}${meal.used_saved_time ? " · time eaten not recorded" : ""}`}
+            />
+          ))}
+          {(offset > 0 || history.has_more) && (
+            <div className="pagination">
+              <button disabled={offset === 0} onClick={() => setOffset((value) => Math.max(0, value - history.page_size))}>
+                Newer
+              </button>
+              <button disabled={!history.has_more} onClick={() => setOffset((value) => value + history.page_size)}>
+                Older
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
 
 function Progress({ day, nutrient, label, unit }: {
   day: NutritionDay;
@@ -126,22 +214,14 @@ export function Today() {
         </p>
       </section>
 
-      <h2>Meals</h2>
+      <h2>Today's meals</h2>
       {day.meals.length === 0 && (
         <p className="hint">No meals logged today. Use /meal in the chat.</p>
       )}
       {day.meals.map((meal) => (
-        <article className="card" key={meal.id}>
-          <div className="progress-label">
-            <span className="hint">{meal.time}</span>
-            <strong>{amount(meal.calories)} kcal</strong>
-          </div>
-          <p>{meal.description ?? "Meal details unavailable"}</p>
-          <p className="hint">
-            {MACROS.map(([nutrient, label]) => `${label} ${amount(meal[nutrient])} g`).join(" · ")}
-          </p>
-        </article>
+        <MealCard key={meal.id} meal={meal} when={meal.time} />
       ))}
+      <EarlierMeals />
     </main>
   );
 }

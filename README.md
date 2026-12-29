@@ -159,14 +159,25 @@ remain subsequent MVP work.
 ### Telegram Mini App
 
 A read-only Mini App in `webapp/` shows today's meals and progress against the
-current targets, plus paginated confirmed workout history with exercise and
-set details. Dates use the user's configured timezone (UTC if unset); exercise
+current targets, followed by paginated earlier meals. Meals without a recorded
+consumption time appear in the history with their saved time marked; they are
+not included in today's totals. The app also shows paginated confirmed workout
+history with exercise and set details. Dates use the user's configured timezone (UTC if unset); exercise
 order is alphabetical because the original exercise order is not stored. Workout
 dates use the saved time when a start time is unavailable. The API serves the
-built files at `/app/`. `/api/nutrition/day` and `/api/workouts` authenticate
-each request by verifying the signature on Telegram's `initData` (valid for 24 hours) for the bot identified
+built files at `/app/`. `/api/nutrition/day`, `/api/nutrition/history` and
+`/api/workouts` authenticate each request by verifying the signature on
+Telegram's `initData` (valid for 24 hours) for the bot identified
 by `TELEGRAM_BOT_ID`. The bot token is not needed. Users must already have
 messaged an RNR bot backed by the same database; the app never creates profiles.
+
+The Workouts screen also charts the heaviest recorded set per session for a
+selected exercise. Names are grouped case- and whitespace-insensitively; kg and
+lb are converted to kg for comparison. Sets with missing, unsupported or invalid
+weights or units are excluded and counted. When weights tie, the set with more
+recorded reps is selected. Points are evenly spaced by session, not by elapsed
+time, and selecting a point shows its reps and original recorded weight.
+`/api/exercises` and `/api/exercises/progress` use the same authentication.
 
 To try it with a separate test bot:
 

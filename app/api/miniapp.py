@@ -3,6 +3,7 @@
 import logging
 from datetime import UTC, date, datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
@@ -10,7 +11,10 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.auth import current_user_id
 from app.core.nutrition_goals import goal_label
-from app.core.reports import nutrition_day, user_timezone, workout_history
+from app.core.reports import (
+    exercise_names, exercise_progress, nutrition_day, nutrition_day_bounds, nutrition_history,
+    user_timezone, workout_history,
+)
 from app.db.session import get_session_factory
 
 router = APIRouter(prefix="/api")
@@ -18,6 +22,13 @@ logger = logging.getLogger(__name__)
 
 NUTRIENTS = ("calories", "protein_grams", "carbohydrates_grams", "fat_grams", "fiber_grams")
 WORKOUT_PAGE_SIZE = 10
+NUTRITION_PAGE_SIZE = 10
+
+
+def local_time(value: datetime, timezone: ZoneInfo) -> datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(timezone)
 
 
 class Nutrients(BaseModel):
@@ -49,6 +60,20 @@ class NutritionDay(BaseModel):
     meals: list[Meal]
 
 
+class HistoricalMeal(Nutrients):
+    id: UUID
+    logged_at: datetime
+    used_saved_time: bool
+    description: str | None
+
+
+class NutritionHistory(BaseModel):
+    timezone: str
+    meals: list[HistoricalMeal]
+    has_more: bool
+    page_size: int
+
+
 class ExerciseSet(BaseModel):
     id: UUID
     set_number: int
@@ -78,6 +103,33 @@ class WorkoutHistory(BaseModel):
     page_size: int
 
 
+class ExerciseOption(BaseModel):
+    key: str
+    name: str
+
+
+class ExerciseList(BaseModel):
+    exercises: list[ExerciseOption]
+
+
+class ProgressPoint(BaseModel):
+    session_id: UUID
+    logged_at: datetime
+    used_saved_time: bool
+    weight_kg: float
+    reps: int | None
+    original_weight: float
+    original_unit: str
+
+
+class ExerciseProgress(BaseModel):
+    timezone: str
+    timezone_configured: bool
+    points: list[ProgressPoint]
+    excluded_sets: int
+    sessions_without_valid_weight: int
+
+
 @router.get("/nutrition/day")
 def today_nutrition(
     response: Response, user_id: UUID = Depends(current_user_id)
@@ -101,13 +153,11 @@ def today_nutrition(
 
     items = []
     for meal in meals:
-        consumed_at = meal.consumed_at
-        if consumed_at.tzinfo is None:
-            consumed_at = consumed_at.replace(tzinfo=UTC)
+        assert meal.consumed_at is not None
         items.append(
             Meal(
                 id=meal.id,
-                time=consumed_at.astimezone(timezone).strftime("%H:%M"),
+                time=local_time(meal.consumed_at, timezone).strftime("%H:%M"),
                 description=meal.description,
                 **{name: getattr(meal, name) for name in NUTRIENTS},
             )
@@ -125,6 +175,41 @@ def today_nutrition(
         totals=Nutrients(**totals),
         missing=missing,
         meals=items,
+    )
+
+
+@router.get("/nutrition/history")
+def past_nutrition(
+    response: Response,
+    offset: int = Query(default=0, ge=0),
+    user_id: UUID = Depends(current_user_id),
+) -> NutritionHistory:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            timezone, _, _ = user_timezone(session, user_id)
+            today_start, _ = nutrition_day_bounds(datetime.now(timezone).date(), timezone)
+            meals, has_more = nutrition_history(
+                session, user_id, today_start, offset, NUTRITION_PAGE_SIZE
+            )
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load nutrition history: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+
+    return NutritionHistory(
+        timezone=timezone.key,
+        meals=[
+            HistoricalMeal(
+                id=meal.id,
+                logged_at=local_time(meal.consumed_at or meal.created_at, timezone),
+                used_saved_time=meal.consumed_at is None,
+                description=meal.description,
+                **{name: getattr(meal, name) for name in NUTRIENTS},
+            )
+            for meal in meals
+        ],
+        has_more=has_more,
+        page_size=NUTRITION_PAGE_SIZE,
     )
 
 
@@ -155,20 +240,15 @@ def workouts(
             )
         )
 
-    def local_time(value: datetime) -> datetime:
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=UTC)
-        return value.astimezone(timezone)
-
     return WorkoutHistory(
         timezone=timezone.key,
         timezone_configured=configured,
         workouts=[
             Workout(
                 id=workout.id,
-                logged_at=local_time(workout.started_at or workout.created_at),
+                logged_at=local_time(workout.started_at or workout.created_at, timezone),
                 used_saved_time=workout.started_at is None,
-                ended_at=local_time(workout.ended_at) if workout.ended_at else None,
+                ended_at=local_time(workout.ended_at, timezone) if workout.ended_at else None,
                 exercises=[
                     Exercise(name=name, sets=items)
                     for name, items in exercises.get(workout.id, {}).items()
@@ -178,4 +258,61 @@ def workouts(
         ],
         has_more=has_more,
         page_size=WORKOUT_PAGE_SIZE,
+    )
+
+
+@router.get("/exercises")
+def exercises(response: Response, user_id: UUID = Depends(current_user_id)) -> ExerciseList:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            names = exercise_names(session, user_id)
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load exercises: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+    return ExerciseList(
+        exercises=[
+            ExerciseOption(key=key, name=" ".join(variants[0].split()))
+            for key, variants in sorted(names.items())
+        ]
+    )
+
+
+@router.get("/exercises/progress")
+def progress(
+    response: Response,
+    exercise: str = Query(min_length=1, max_length=480),
+    user_id: UUID = Depends(current_user_id),
+) -> ExerciseProgress:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            timezone, configured, _ = user_timezone(session, user_id)
+            result = exercise_progress(session, user_id, exercise)
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load exercise progression: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Exercise not found.")
+    points, excluded_sets, excluded_sessions = result
+    chart_points = []
+    for workout, workout_set, weight_kg in points:
+        assert workout_set.weight is not None and workout_set.weight_unit is not None
+        chart_points.append(
+            ProgressPoint(
+                session_id=workout.id,
+                logged_at=local_time(workout.started_at or workout.created_at, timezone),
+                used_saved_time=workout.started_at is None,
+                weight_kg=weight_kg,
+                reps=workout_set.reps,
+                original_weight=workout_set.weight,
+                original_unit=workout_set.weight_unit,
+            )
+        )
+    return ExerciseProgress(
+        timezone=timezone.key,
+        timezone_configured=configured,
+        points=chart_points,
+        excluded_sets=excluded_sets,
+        sessions_without_valid_weight=excluded_sessions,
     )
