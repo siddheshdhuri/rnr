@@ -36,6 +36,22 @@ completed sets appear in the final `/endworkout` preview, which still requires
 confirmation. Session edits do not change the saved routine. Live sessions
 expire after eight hours of inactivity; deleting a routine does not delete a
 running copy or past workouts.
+
+Fasting is an optional time log, not medical guidance. In a private chat,
+`/startfast` starts a fast and `/endfast` completes it. Only one fast can be
+active at a time. `/fasts` lists the active fast and recent completed fasts,
+with deletion requiring confirmation; `/fasts 2` shows older entries.
+To correct a time, copy the ID from `/fasts` and use
+`/editfast ID YYYY-MM-DDTHH:MM` for an active fast or
+`/editfast ID YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM` for a completed fast.
+Times are interpreted in the profile timezone (UTC if unset). Ambiguous
+daylight-saving times must include the local UTC offset, for example
+`2026-11-01T01:30-04:00` in America/New_York; nonexistent local times are
+rejected. Times cannot be in the future, and an end cannot precede a start.
+The tracker does not set fasting goals, infer when eating occurred, or claim to
+measure metabolic stages. Fasting may not be suitable for everyone; consider
+speaking to a clinician before fasting.
+
 `/meal <food and amount>` requests approximate calories and macros from the configured LLM
 adapter, then presents a Confirm/Cancel preview before saving. Ambiguous portions
 ask for clarification; users can correct a pending preview with another `/meal`
@@ -153,8 +169,7 @@ deletion requires a second confirmation. For optional photo analysis, configure
 `VISION_API_KEY` with a DigitalOcean **model access key** and `VISION_MODEL`
 with an available vision-capable serverless model ID. These are separate from
 the existing agent endpoint and its key; keep `VISION_API_KEY` encrypted.
-Photo analysis incurs separate inference costs. Cardio and fasting
-remain subsequent MVP work.
+Photo analysis incurs separate inference costs. Cardio remains subsequent MVP work.
 
 ### Telegram Mini App
 
@@ -187,6 +202,13 @@ and the three preceding weeks. The current week is marked as in progress through
 today; a zero means no sessions were saved. It uses the start time, or the saved
 time when no start time is recorded. `/api/workouts/frequency` is authenticated
 in the same way.
+
+The Fasting screen shows the active fast's elapsed time and paginated completed
+fasts. It is read-only; use the chat commands to start, end, correct, or delete
+fasts. `/api/fasting` uses the same authentication and disables caching.
+Migration `0013_fasting_active` adds a unique index for active fasts. If an
+existing database contains multiple active fasts for a user, resolve those
+records before applying the migration; it does not discard or alter them.
 
 To try it with a separate test bot:
 

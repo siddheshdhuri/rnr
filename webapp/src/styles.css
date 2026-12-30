@@ -21,6 +21,8 @@ main {
 
 .navigation button {
   flex: 1;
+  min-width: 0;
+  padding: 0.6rem 0.4rem;
 }
 
 .navigation button[aria-pressed="false"] {
@@ -120,6 +122,12 @@ button:disabled {
   display: flex;
   justify-content: space-between;
   margin-top: 1rem;
+}
+
+.fast-timer {
+  font-size: 2rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
 }
 
 .card-heading {

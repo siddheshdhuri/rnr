@@ -31,6 +31,7 @@ from app.adapters.telegram import (
     send_message,
 )
 from app.core.config import get_settings
+from app.core.fasting import as_utc, format_fast_duration, parse_fast_time
 from app.core.nutrition import NutritionExtraction, PhotoMealObservation, nutrition_preview
 from app.core.nutrition_goals import (
     NutritionGoalInputs,
@@ -56,6 +57,7 @@ from app.db.models import (
     ActiveWorkoutSession,
     AgentJob,
     ChannelUserLink,
+    FastingLog,
     InboundEvent,
     NutritionDraft,
     NutritionGoal,
@@ -139,6 +141,7 @@ def _telegram_message_reply(text: str | None) -> str:
             "Use /workouts to view, edit, or delete recent sessions, or /summary "
             "for your weekly activity. "
             "Use /routines to create and start reusable workout routines. "
+            "Use /startfast, /endfast, and /fasts to track fasting. "
             "Use /meal to log food, /nutrition to see today's intake, and "
             "/meals to browse or manage saved meals, and "
             "/nutritionweek for a weekly nutrition summary. Use "
@@ -163,7 +166,8 @@ def _telegram_message_reply(text: str | None) -> str:
         "clarify portions with /photo before confirming. "
         "Use /timezone Europe/London to set your local timezone. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
-        "for your weekly activity. Use /routines for reusable workout routines."
+        "for your weekly activity. Use /routines for reusable workout routines. "
+        "Use /startfast, /endfast, and /fasts to track fasting."
     )
 
 
@@ -473,7 +477,9 @@ def process_inbound_event(job_id: str) -> None:
                 if _telegram_callback(event.payload) is not None:
                     callback = _telegram_callback(event.payload)
                     callback_data = callback.get("data") if callback else None
-                    if isinstance(callback_data, str) and callback_data.startswith(
+                    if isinstance(callback_data, str) and callback_data.startswith("fast:"):
+                        _handle_fast_callback(session, user_id, event.payload)
+                    elif isinstance(callback_data, str) and callback_data.startswith(
                         "rt:"
                     ):
                         _handle_routine_callback(session, user_id, event.payload)
@@ -520,7 +526,18 @@ def process_inbound_event(job_id: str) -> None:
                                     session, user_id, chat_id, photo_observation, photo_caption
                                 )
                         elif text and _is_command(text):
-                            if command == "/setgoals" and not _message_is_private(
+                            if command in ("/startfast", "/endfast", "/fasts", "/editfast"):
+                                if not _message_is_private(event.payload):
+                                    _add_text_outbox(
+                                        session, user_id, chat_id,
+                                        "For privacy, manage fasts in a private chat with RNR.",
+                                    )
+                                else:
+                                    _handle_fast_command(
+                                        session, user_id, chat_id, command,
+                                        _command_arguments(text),
+                                    )
+                            elif command == "/setgoals" and not _message_is_private(
                                 event.payload
                             ):
                                 _add_text_outbox(
@@ -954,6 +971,197 @@ def _add_text_outbox(
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     session.add(OutboxMessage(user_id=user_id, provider="telegram", payload=payload))
+
+
+def _fast_time(value: datetime, timezone: ZoneInfo) -> str:
+    return as_utc(value).astimezone(timezone).strftime("%Y-%m-%d %H:%M %Z")
+
+
+def _handle_fast_command(
+    session: Session, user_id: UUID, chat_id: str, command: str, arguments: str
+) -> None:
+    timezone, configured, _ = _user_timezone(session, user_id)
+    if command in ("/startfast", "/endfast") and arguments:
+        _add_text_outbox(session, user_id, chat_id, f"Use {command} without arguments.")
+        return
+
+    if command == "/fasts":
+        if arguments and (not arguments.isascii() or not arguments.isdigit() or len(arguments) > 6):
+            _add_text_outbox(session, user_id, chat_id, "Use /fasts or /fasts followed by a page number.")
+            return
+        page = int(arguments) if arguments else 1
+        if page < 1:
+            _add_text_outbox(session, user_id, chat_id, "Page numbers start at 1.")
+            return
+        active = session.scalar(select(FastingLog).where(
+            FastingLog.user_id == user_id, FastingLog.ended_at.is_(None)
+        ))
+        completed = list(session.scalars(
+            select(FastingLog)
+            .where(FastingLog.user_id == user_id, FastingLog.ended_at.is_not(None))
+            .order_by(FastingLog.started_at.desc(), FastingLog.id.desc())
+            .offset((page - 1) * 5)
+            .limit(6)
+        ))
+        has_more = len(completed) > 5
+        completed = completed[:5]
+        lines = [f"Fasts, page {page} (times in {timezone.key})"]
+        if not configured:
+            lines.append("Set your timezone with /timezone.")
+        entries = ([active] if active else []) + completed
+        if not entries:
+            lines.append("No fasts on this page." if page > 1 else "No fasts recorded. Use /startfast to start one.")
+        buttons = []
+        now = datetime.now(UTC)
+        for fast in entries:
+            end = fast.ended_at or now
+            status = "Active" if fast.ended_at is None else "Completed"
+            lines.append(
+                f"\n{status}: {_fast_time(fast.started_at, timezone)}"
+                + (f" to {_fast_time(fast.ended_at, timezone)}" if fast.ended_at else "")
+                + f"\nDuration: {format_fast_duration(fast.started_at, end)}"
+                + f"\nID: {fast.id}"
+            )
+            if has_more:
+                lines.append(f"Older fasts: /fasts {page + 1}")
+            if page > 1:
+                lines.append(f"Newer fasts: /fasts {page - 1}")
+            buttons.append([{
+                "text": f"Delete {status.lower()} fast ({_fast_time(fast.started_at, timezone)})",
+                "callback_data": f"fast:delete:{fast.id}",
+            }])
+        lines.append(
+            "\nCorrect a time: /editfast ID YYYY-MM-DDTHH:MM"
+            " [YYYY-MM-DDTHH:MM]. For completed fasts include both times;"
+            " for an active fast include only the start."
+        )
+        _add_text_outbox(
+            session, user_id, chat_id, "\n".join(lines),
+            {"inline_keyboard": buttons} if buttons else None,
+        )
+        return
+
+    session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
+    now = datetime.now(UTC)
+    if command in ("/startfast", "/endfast"):
+        active = session.scalar(
+            select(FastingLog)
+            .where(FastingLog.user_id == user_id, FastingLog.ended_at.is_(None))
+            .with_for_update()
+        )
+        if command == "/startfast":
+            if active:
+                reply = "You already have an active fast. Use /fasts to view it or /endfast to finish it."
+            else:
+                session.add(FastingLog(user_id=user_id, started_at=now))
+                reply = f"Fast started at {_fast_time(now, timezone)}. Use /endfast when you finish."
+        elif active is None:
+            reply = "There is no active fast. Use /startfast to start one."
+        elif as_utc(active.started_at) > now:
+            reply = "This fast starts in the future. Correct it with /editfast before ending it."
+        else:
+            active.ended_at = now
+            reply = (
+                f"Fast ended at {_fast_time(now, timezone)}. "
+                f"Duration: {format_fast_duration(active.started_at, now)}."
+            )
+        _add_text_outbox(session, user_id, chat_id, reply)
+        return
+
+    parts = arguments.split()
+    if len(parts) not in (2, 3):
+        reply = (
+            "Use /editfast ID YYYY-MM-DDTHH:MM [YYYY-MM-DDTHH:MM]. "
+            "Get the ID from /fasts; completed fasts require both start and end."
+        )
+    else:
+        try:
+            fast_id = UUID(parts[0])
+            start = parse_fast_time(parts[1], timezone)
+            end = parse_fast_time(parts[2], timezone) if len(parts) == 3 else None
+        except ValueError:
+            reply = (
+                "Invalid ID or time. Use /fasts for the ID and YYYY-MM-DDTHH:MM for times. "
+                "For ambiguous daylight-saving times, include an offset, e.g. -04:00; "
+                "nonexistent local times cannot be used."
+            )
+        else:
+            fast = session.scalar(
+                select(FastingLog)
+                .where(FastingLog.id == fast_id, FastingLog.user_id == user_id)
+                .with_for_update()
+            )
+            if fast is None:
+                reply = "That fast is not available."
+            elif (fast.ended_at is None) != (end is None):
+                reply = "Active fasts need a start time only; completed fasts need both start and end."
+            elif start > now or (end is not None and end > now):
+                reply = "Fast times cannot be in the future. Nothing was changed."
+            elif end is not None and end < start:
+                reply = "The end must not be before the start. Nothing was changed."
+            else:
+                fast.started_at = start
+                fast.ended_at = end
+                reply = "Fast times updated. Use /fasts to review them."
+    _add_text_outbox(session, user_id, chat_id, reply)
+
+
+def _handle_fast_callback(session: Session, user_id: UUID, payload: dict[str, object]) -> None:
+    callback = _telegram_callback(payload)
+    if callback is None or not isinstance(callback.get("id"), str):
+        return
+    callback_id = callback["id"]
+    message = callback.get("message")
+    chat = message.get("chat") if isinstance(message, dict) else None
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    message_id = message.get("message_id") if isinstance(message, dict) else None
+    data = callback.get("data")
+    parts = data.split(":") if isinstance(data, str) else []
+    try:
+        fast_id = UUID(parts[2]) if len(parts) == 3 else None
+    except ValueError:
+        fast_id = None
+    action = parts[1] if len(parts) == 3 and parts[0] == "fast" else ""
+    feedback = "This fasting action is invalid."
+    if not isinstance(chat, dict) or chat.get("type") != "private":
+        feedback = "For privacy, manage fasts in a private chat with RNR."
+    elif fast_id is not None and action in ("delete", "confirm", "cancel"):
+        session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
+        fast = session.scalar(
+            select(FastingLog)
+            .where(FastingLog.id == fast_id, FastingLog.user_id == user_id)
+            .with_for_update()
+        )
+        if fast is None:
+            feedback = "That fast is no longer available."
+        elif action == "delete" and isinstance(chat_id, (int, str)) and not isinstance(chat_id, bool):
+            timezone, _, _ = _user_timezone(session, user_id)
+            _add_text_outbox(
+                session, user_id, str(chat_id),
+                f"Delete the fast started {_fast_time(fast.started_at, timezone)}? This cannot be undone.",
+                {"inline_keyboard": [[
+                    {"text": "Delete permanently", "callback_data": f"fast:confirm:{fast.id}"},
+                    {"text": "Keep fast", "callback_data": f"fast:cancel:{fast.id}"},
+                ]]},
+            )
+            feedback = "Please confirm deletion in the chat."
+        elif action == "confirm":
+            session.delete(fast)
+            feedback = "Fast deleted."
+        elif action == "cancel":
+            feedback = "Deletion canceled. The fast is unchanged."
+    session.add(OutboxMessage(
+        user_id=user_id, provider="telegram",
+        payload={"action": "answer_callback_query", "callback_query_id": callback_id, "text": feedback},
+    ))
+    if (
+        isinstance(chat_id, (str, int)) and not isinstance(chat_id, bool)
+        and isinstance(message_id, int) and not isinstance(message_id, bool)
+    ):
+        session.add(OutboxMessage(
+            user_id=user_id, provider="telegram",
+            payload={"action": "remove_inline_keyboard", "chat_id": str(chat_id), "message_id": message_id},
+        ))
 
 
 def _recent_workouts_reply(

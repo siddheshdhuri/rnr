@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.models import (
-    Base, ChannelUserLink, NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet,
+    Base, ChannelUserLink, FastingLog, NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet,
 )
 from app.main import app
 
@@ -132,6 +132,42 @@ class MiniAppApiTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(self.get_day(init_data).status_code, 401)
         self.assertEqual(self.client.get("/api/nutrition/day").status_code, 401)
+
+    def test_fasting_history_is_private_paginated_and_timezone_aware(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            other = self.add_user(session, "43")
+            session.add(FastingLog(user_id=me.id, started_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC)))
+            session.add(FastingLog(user_id=other.id, started_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC)))
+            session.add(FastingLog(
+                user_id=other.id, started_at=datetime(2026, 2, 20, tzinfo=UTC),
+                ended_at=datetime(2026, 2, 20, 1, tzinfo=UTC),
+            ))
+            for day in range(11):
+                start = datetime(2026, 2, 1, tzinfo=UTC) + timedelta(days=day)
+                session.add(FastingLog(user_id=me.id, started_at=start, ended_at=start + timedelta(hours=5)))
+
+        headers = {"Authorization": f"tma {signed_init_data()}"}
+        response = self.client.get("/api/fasting", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        data = response.json()
+        self.assertEqual(data["active"]["started_at"], "2026-03-08T12:00:00+05:30")
+        self.assertEqual(len(data["fasts"]), 10)
+        self.assertTrue(data["has_more"])
+        self.assertEqual(len(self.client.get("/api/fasting?offset=10", headers=headers).json()["fasts"]), 1)
+        self.assertEqual(self.client.get("/api/fasting").status_code, 401)
+        self.assertEqual(self.client.get("/api/fasting?offset=-1", headers=headers).status_code, 422)
+
+    def test_fasting_empty_and_database_error(self) -> None:
+        with self.sessions.begin() as session:
+            self.add_user(session, "42")
+        headers = {"Authorization": f"tma {signed_init_data()}"}
+        body = self.client.get("/api/fasting", headers=headers).json()
+        self.assertIsNone(body["active"])
+        self.assertEqual(body["fasts"], [])
+        with patch("app.api.miniapp.get_session_factory", side_effect=SQLAlchemyError):
+            self.assertEqual(self.client.get("/api/fasting", headers=headers).status_code, 503)
 
     def test_unknown_telegram_user_is_told_to_start_the_bot(self) -> None:
         response = self.get_day(signed_init_data(999))

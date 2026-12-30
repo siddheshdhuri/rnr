@@ -2,13 +2,14 @@ import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Today } from "./Today";
 import { Workouts } from "./Workouts";
+import { Fasting } from "./Fasting";
 import "./styles.css";
 
 window.Telegram?.WebApp.ready();
 window.Telegram?.WebApp.expand();
 
 function App() {
-  const [page, setPage] = useState<"today" | "workouts">("today");
+  const [page, setPage] = useState<"today" | "workouts" | "fasting">("today");
 
   return (
     <>
@@ -17,8 +18,9 @@ function App() {
         <button aria-pressed={page === "workouts"} onClick={() => setPage("workouts")}>
           Workouts
         </button>
+        <button aria-pressed={page === "fasting"} onClick={() => setPage("fasting")}>Fasting</button>
       </nav>
-      {page === "today" ? <Today /> : <Workouts />}
+      {page === "today" ? <Today /> : page === "workouts" ? <Workouts /> : <Fasting />}
     </>
   );
 }
