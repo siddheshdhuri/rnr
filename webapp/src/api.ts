@@ -82,6 +82,22 @@ export interface WorkoutFrequency {
   }[];
 }
 
+export interface FastingHistory {
+  timezone: string;
+  timezone_configured: boolean;
+  server_now: string;
+  active: Fast | null;
+  fasts: Fast[];
+  has_more: boolean;
+  page_size: number;
+}
+
+export interface Fast {
+  id: string;
+  started_at: string;
+  ended_at: string | null;
+}
+
 export interface ExerciseOption {
   key: string;
   name: string;
@@ -137,6 +153,10 @@ export function fetchWorkouts(offset: number, signal: AbortSignal): Promise<Work
 
 export function fetchWorkoutFrequency(signal: AbortSignal): Promise<WorkoutFrequency> {
   return fetchApi<WorkoutFrequency>("/api/workouts/frequency", signal);
+}
+
+export function fetchFasting(offset: number, signal: AbortSignal): Promise<FastingHistory> {
+  return fetchApi<FastingHistory>(`/api/fasting?offset=${offset}`, signal);
 }
 
 export function fetchExercises(signal: AbortSignal): Promise<{ exercises: ExerciseOption[] }> {

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.auth import current_user_id
@@ -15,7 +16,7 @@ from app.core.reports import (
     exercise_names, exercise_progress, nutrition_day, nutrition_day_bounds, nutrition_history,
     nutrition_meals_by_day, user_timezone, workout_history, workout_weekly_counts,
 )
-from app.db.models import NutritionLog
+from app.db.models import FastingLog, NutritionLog
 from app.db.session import get_session_factory
 
 router = APIRouter(prefix="/api")
@@ -24,6 +25,7 @@ logger = logging.getLogger(__name__)
 NUTRIENTS = ("calories", "protein_grams", "carbohydrates_grams", "fat_grams", "fiber_grams")
 WORKOUT_PAGE_SIZE = 10
 NUTRITION_PAGE_SIZE = 10
+FASTING_PAGE_SIZE = 10
 WORKOUT_FREQUENCY_WEEKS = 4
 
 
@@ -126,6 +128,22 @@ class WorkoutHistory(BaseModel):
     timezone: str
     timezone_configured: bool
     workouts: list[Workout]
+    has_more: bool
+    page_size: int
+
+
+class Fast(BaseModel):
+    id: UUID
+    started_at: datetime
+    ended_at: datetime | None
+
+
+class FastingHistory(BaseModel):
+    timezone: str
+    timezone_configured: bool
+    server_now: datetime
+    active: Fast | None
+    fasts: list[Fast]
     has_more: bool
     page_size: int
 
@@ -321,6 +339,50 @@ def workouts(
         ],
         has_more=has_more,
         page_size=WORKOUT_PAGE_SIZE,
+    )
+
+
+@router.get("/fasting")
+def fasting_history(
+    response: Response,
+    offset: int = Query(default=0, ge=0),
+    user_id: UUID = Depends(current_user_id),
+) -> FastingHistory:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            timezone, configured, _ = user_timezone(session, user_id)
+            active = session.scalar(select(FastingLog).where(
+                FastingLog.user_id == user_id, FastingLog.ended_at.is_(None)
+            ))
+            completed = list(session.scalars(
+                select(FastingLog)
+                .where(FastingLog.user_id == user_id, FastingLog.ended_at.is_not(None))
+                .order_by(FastingLog.started_at.desc(), FastingLog.id.desc())
+                .offset(offset)
+                .limit(FASTING_PAGE_SIZE + 1)
+            ))
+            def item(fast: FastingLog) -> Fast:
+                return Fast(
+                    id=fast.id,
+                    started_at=local_time(fast.started_at, timezone),
+                    ended_at=local_time(fast.ended_at, timezone) if fast.ended_at else None,
+                )
+
+            active_item = item(active) if active else None
+            items = [item(fast) for fast in completed[:FASTING_PAGE_SIZE]]
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load fasting history: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+
+    return FastingHistory(
+        timezone=timezone.key,
+        timezone_configured=configured,
+        server_now=datetime.now(UTC),
+        active=active_item,
+        fasts=items,
+        has_more=len(completed) > FASTING_PAGE_SIZE,
+        page_size=FASTING_PAGE_SIZE,
     )
 
 
