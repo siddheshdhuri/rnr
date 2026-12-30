@@ -1,17 +1,26 @@
+from pathlib import Path
+
 from fastapi import FastAPI, HTTPException
+from fastapi.staticfiles import StaticFiles
 from redis.exceptions import RedisError
 from rq.registry import FailedJobRegistry
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.miniapp import router as miniapp_router
 from app.api.webhooks import router as webhooks_router
 from app.core.config import get_settings
 from app.db.models import AgentJob, InboundEvent, OutboxMessage
 from app.db.session import get_engine, get_session_factory
 from app.queue import get_redis_connection, get_queue
 
+WEBAPP_DIST = Path(__file__).resolve().parent.parent / "webapp" / "dist"
+
 app = FastAPI(title="RNR")
 app.include_router(webhooks_router)
+app.include_router(miniapp_router)
+if WEBAPP_DIST.is_dir():
+    app.mount("/app", StaticFiles(directory=WEBAPP_DIST, html=True), name="miniapp")
 
 
 @app.get("/health/live")

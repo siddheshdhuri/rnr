@@ -4,6 +4,15 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+def normalize_weight_unit(value: str) -> str:
+    normalized = value.casefold().strip()
+    if normalized in ("kg", "kilogram", "kilograms"):
+        return "kg"
+    if normalized in ("lb", "lbs", "pound", "pounds"):
+        return "lb"
+    return normalized
+
+
 class WorkoutSetDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -27,12 +36,7 @@ class WorkoutSetDraft(BaseModel):
             return None
         if not isinstance(value, str):
             raise ValueError("weight_unit must be kg, lb, or null")
-        normalized = value.casefold().strip()
-        if normalized in ("kg", "kilogram", "kilograms"):
-            return "kg"
-        if normalized in ("lb", "lbs", "pound", "pounds"):
-            return "lb"
-        return normalized
+        return normalize_weight_unit(value)
 
     @model_validator(mode="after")
     def require_unit_for_weight(self) -> "WorkoutSetDraft":
