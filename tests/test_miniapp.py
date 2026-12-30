@@ -88,11 +88,21 @@ class MiniAppApiTests(unittest.TestCase):
             headers={"Authorization": f"tma {init_data}"},
         )
 
+    def get_workout_frequency(self, init_data: str):
+        return self.client.get(
+            "/api/workouts/frequency", headers={"Authorization": f"tma {init_data}"}
+        )
+
     def get_nutrition_history(self, init_data: str, offset: int = 0):
         return self.client.get(
             "/api/nutrition/history",
             params={"offset": offset},
             headers={"Authorization": f"tma {init_data}"},
+        )
+
+    def get_nutrition_trends(self, init_data: str):
+        return self.client.get(
+            "/api/nutrition/trends", headers={"Authorization": f"tma {init_data}"}
         )
 
     def get_exercises(self, init_data: str):
@@ -242,6 +252,81 @@ class MiniAppApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private", response.text)
 
+    def test_nutrition_trends_distinguish_unlogged_zero_and_incomplete_days(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            me.timezone = "America/Los_Angeles"
+            other = self.add_user(session, "43")
+            session.add_all([
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 4, 7, 59, tzinfo=UTC),
+                             calories=9999),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 4, 8, 0, tzinfo=UTC),
+                             calories=100, protein_grams=5),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 6, 20, 0, tzinfo=UTC),
+                             calories=0, protein_grams=0, carbohydrates_grams=0,
+                             fat_grams=0, fiber_grams=0),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 7, 20, 0, tzinfo=UTC)),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 8, 20, 0, tzinfo=UTC),
+                             calories=200, protein_grams=15),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 8, 21, 0, tzinfo=UTC),
+                             calories=None, protein_grams=5),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 10, 8, 30, tzinfo=UTC),
+                             calories=400, fiber_grams=5),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 10, 10, 30, tzinfo=UTC),
+                             calories=500, fiber_grams=None),
+                NutritionLog(user_id=me.id, consumed_at=datetime(2024, 3, 11, 7, 0, tzinfo=UTC),
+                             calories=8888),
+                NutritionLog(user_id=me.id, consumed_at=None, calories=7777),
+                NutritionLog(user_id=other.id, consumed_at=datetime(2024, 3, 8, 20, 0, tzinfo=UTC),
+                             calories=6666),
+            ])
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2024, 3, 11, 1, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        with patch("app.api.miniapp.datetime", FixedDateTime):
+            response = self.get_nutrition_trends(signed_init_data())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        body = response.json()
+        self.assertEqual(body["timezone"], "America/Los_Angeles")
+        self.assertEqual([day["date"] for day in body["days"]],
+                         [f"2024-03-{day:02d}" for day in range(4, 11)])
+        days = {day["date"]: day for day in body["days"]}
+        self.assertEqual(days["2024-03-04"]["totals"]["calories"], 100)
+        self.assertEqual(days["2024-03-05"]["meal_count"], 0)
+        self.assertTrue(all(value is None for value in days["2024-03-05"]["totals"].values()))
+        self.assertEqual(days["2024-03-06"]["totals"]["calories"], 0)
+        self.assertEqual(days["2024-03-06"]["meal_count"], 1)
+        self.assertIsNone(days["2024-03-07"]["totals"]["calories"])
+        self.assertEqual(days["2024-03-07"]["missing"]["calories"], 1)
+        self.assertEqual(days["2024-03-08"]["totals"]["calories"], 200)
+        self.assertEqual(days["2024-03-08"]["missing"]["calories"], 1)
+        self.assertEqual(days["2024-03-08"]["totals"]["protein_grams"], 20)
+        self.assertEqual(days["2024-03-10"]["meal_count"], 2)
+        self.assertEqual(days["2024-03-10"]["totals"]["calories"], 900)
+        self.assertEqual(days["2024-03-10"]["missing"]["fiber_grams"], 1)
+
+    def test_nutrition_trends_auth_empty_and_database_error(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            me.timezone = None
+        self.assertEqual(self.get_nutrition_trends("").status_code, 401)
+        self.assertEqual(self.get_nutrition_trends(signed_init_data(999)).status_code, 403)
+        result = self.get_nutrition_trends(signed_init_data()).json()
+        self.assertFalse(result["timezone_configured"])
+        self.assertEqual(result["timezone"], "UTC")
+        self.assertEqual(len(result["days"]), 7)
+        self.assertTrue(all(day["meal_count"] == 0 for day in result["days"]))
+        with patch("app.api.miniapp.nutrition_meals_by_day", side_effect=SQLAlchemyError("private")):
+            response = self.get_nutrition_trends(signed_init_data())
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("private", response.text)
+
     def test_workouts_are_user_scoped_and_show_local_times_and_set_details(self) -> None:
         with self.sessions.begin() as session:
             me = self.add_user(session, "42")
@@ -309,6 +394,76 @@ class MiniAppApiTests(unittest.TestCase):
         self.assertEqual(self.get_workouts(signed_init_data(999)).status_code, 403)
         self.assertEqual(self.get_workouts(signed_init_data(), offset=-1).status_code, 422)
         self.assertEqual(self.get_workouts(signed_init_data()).json()["workouts"], [])
+
+    def test_workout_frequency_groups_local_weeks_across_dst_and_limits_users(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            me.timezone = "America/Los_Angeles"
+            other = self.add_user(session, "43")
+            timestamps = [
+                datetime(2024, 2, 19, 7, 59, tzinfo=UTC),
+                datetime(2024, 2, 19, 8, 0, tzinfo=UTC),
+                datetime(2024, 2, 26, 7, 59, tzinfo=UTC),
+                datetime(2024, 2, 26, 8, 0, tzinfo=UTC),
+                datetime(2024, 3, 4, 8, 0, tzinfo=UTC),
+                datetime(2024, 3, 11, 6, 59, tzinfo=UTC),
+                datetime(2024, 3, 11, 7, 0, tzinfo=UTC),
+                datetime(2024, 3, 14, 7, 0, tzinfo=UTC),
+            ]
+            workouts = [WorkoutSession(user_id=me.id, started_at=value) for value in timestamps]
+            session.add_all(workouts)
+            session.add(WorkoutSession(
+                user_id=me.id, created_at=datetime(2024, 3, 14, 6, 59, tzinfo=UTC)
+            ))
+            session.add(WorkoutSession(
+                user_id=other.id, started_at=datetime(2024, 3, 11, 8, 0, tzinfo=UTC)
+            ))
+            session.flush()
+            session.add_all([
+                WorkoutSet(session_id=workouts[1].id, exercise="Squat", set_number=1),
+                WorkoutSet(session_id=workouts[1].id, exercise="Squat", set_number=2),
+            ])
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2024, 3, 14, 2, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        with patch("app.api.miniapp.datetime", FixedDateTime):
+            response = self.get_workout_frequency(signed_init_data())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        body = response.json()
+        self.assertEqual(body["timezone"], "America/Los_Angeles")
+        self.assertEqual(body["through_date"], "2024-03-13")
+        self.assertEqual(
+            [(week["week_start"], week["week_end"], week["sessions"], week["is_current"])
+             for week in body["weeks"]],
+            [
+                ("2024-02-19", "2024-02-25", 2, False),
+                ("2024-02-26", "2024-03-03", 1, False),
+                ("2024-03-04", "2024-03-10", 2, False),
+                ("2024-03-11", "2024-03-17", 2, True),
+            ],
+        )
+
+    def test_workout_frequency_auth_empty_and_database_error(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            me.timezone = None
+        self.assertEqual(self.get_workout_frequency("").status_code, 401)
+        self.assertEqual(self.get_workout_frequency(signed_init_data(999)).status_code, 403)
+        result = self.get_workout_frequency(signed_init_data()).json()
+        self.assertEqual(result["timezone"], "UTC")
+        self.assertFalse(result["timezone_configured"])
+        self.assertEqual([week["sessions"] for week in result["weeks"]], [0, 0, 0, 0])
+        self.assertEqual([week["is_current"] for week in result["weeks"]], [False, False, False, True])
+        with patch("app.api.miniapp.workout_weekly_counts", side_effect=SQLAlchemyError("private")):
+            response = self.get_workout_frequency(signed_init_data())
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("private", response.text)
 
     def test_exercise_progress_selects_heaviest_per_session_and_excludes_invalid_sets(self) -> None:
         with self.sessions.begin() as session:

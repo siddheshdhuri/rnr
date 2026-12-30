@@ -36,6 +36,17 @@ export interface NutritionHistory {
   page_size: number;
 }
 
+export interface NutritionTrends {
+  timezone: string;
+  timezone_configured: boolean;
+  days: {
+    date: string;
+    meal_count: number;
+    totals: Nutrients;
+    missing: Record<keyof Nutrients, number>;
+  }[];
+}
+
 export interface WorkoutHistory {
   timezone: string;
   timezone_configured: boolean;
@@ -56,6 +67,18 @@ export interface WorkoutHistory {
         weight_unit: string | null;
       }[];
     }[];
+  }[];
+}
+
+export interface WorkoutFrequency {
+  timezone: string;
+  timezone_configured: boolean;
+  through_date: string;
+  weeks: {
+    week_start: string;
+    week_end: string;
+    sessions: number;
+    is_current: boolean;
   }[];
 }
 
@@ -104,8 +127,16 @@ export function fetchNutritionHistory(offset: number, signal: AbortSignal): Prom
   return fetchApi<NutritionHistory>(`/api/nutrition/history?offset=${offset}`, signal);
 }
 
+export function fetchNutritionTrends(signal: AbortSignal): Promise<NutritionTrends> {
+  return fetchApi<NutritionTrends>("/api/nutrition/trends", signal);
+}
+
 export function fetchWorkouts(offset: number, signal: AbortSignal): Promise<WorkoutHistory> {
   return fetchApi<WorkoutHistory>(`/api/workouts?offset=${offset}`, signal);
+}
+
+export function fetchWorkoutFrequency(signal: AbortSignal): Promise<WorkoutFrequency> {
+  return fetchApi<WorkoutFrequency>("/api/workouts/frequency", signal);
 }
 
 export function fetchExercises(signal: AbortSignal): Promise<{ exercises: ExerciseOption[] }> {

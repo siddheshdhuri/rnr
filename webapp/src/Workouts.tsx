@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { fetchWorkouts, type WorkoutHistory } from "./api";
 import { formatDate } from "./dates";
 import { Progression } from "./Progression";
+import { WorkoutFrequency } from "./WorkoutFrequency";
 
 export function Workouts() {
   const [offset, setOffset] = useState(0);
@@ -45,6 +46,7 @@ export function Workouts() {
         )}
       </header>
 
+      <WorkoutFrequency />
       <Progression />
       <h2>Session history</h2>
       {error && (

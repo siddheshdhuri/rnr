@@ -2,6 +2,7 @@
 
 import logging
 import math
+from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -58,6 +59,28 @@ def nutrition_day(
     return meals, goal
 
 
+def nutrition_meals_by_day(
+    session: Session, user_id: UUID, first_day: date, last_day: date, timezone: ZoneInfo
+) -> dict[date, list[NutritionLog]]:
+    start, _ = nutrition_day_bounds(first_day, timezone)
+    _, end = nutrition_day_bounds(last_day, timezone)
+    meals = session.scalars(
+        select(NutritionLog).where(
+            NutritionLog.user_id == user_id,
+            NutritionLog.consumed_at >= start,
+            NutritionLog.consumed_at < end,
+        )
+    )
+    grouped: dict[date, list[NutritionLog]] = defaultdict(list)
+    for meal in meals:
+        consumed_at = meal.consumed_at
+        assert consumed_at is not None
+        if consumed_at.tzinfo is None:
+            consumed_at = consumed_at.replace(tzinfo=UTC)
+        grouped[consumed_at.astimezone(timezone).date()].append(meal)
+    return grouped
+
+
 def nutrition_history(
     session: Session, user_id: UUID, today_start: datetime, offset: int, limit: int
 ) -> tuple[list[NutritionLog], bool]:
@@ -102,6 +125,29 @@ def workout_history(
         )
     )
     return workouts, sets, has_more
+
+
+def workout_weekly_counts(
+    session: Session, user_id: UUID, first_week: date, today: date, timezone: ZoneInfo
+) -> dict[date, int]:
+    start, _ = nutrition_day_bounds(first_week, timezone)
+    _, end = nutrition_day_bounds(today, timezone)
+    workout_date = func.coalesce(WorkoutSession.started_at, WorkoutSession.created_at)
+    timestamps = session.scalars(
+        select(workout_date).where(
+            WorkoutSession.user_id == user_id,
+            workout_date >= start,
+            workout_date < end,
+        )
+    )
+    counts: dict[date, int] = defaultdict(int)
+    for logged_at in timestamps:
+        if logged_at.tzinfo is None:
+            logged_at = logged_at.replace(tzinfo=UTC)
+        local_day = logged_at.astimezone(timezone).date()
+        week_start = local_day - timedelta(days=local_day.weekday())
+        counts[week_start] += 1
+    return counts
 
 
 def exercise_key(name: str) -> str:

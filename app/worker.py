@@ -39,7 +39,7 @@ from app.core.nutrition_goals import (
     calculate_nutrition_targets,
     goal_label,
 )
-from app.core.reports import nutrition_day
+from app.core.reports import nutrition_day, nutrition_meals_by_day
 from app.core.reports import nutrition_day_bounds as _nutrition_day_bounds
 from app.core.reports import user_timezone as _user_timezone
 from app.core.routines import ActiveRoutine, build_active_routine, parse_routine, parse_set
@@ -1826,25 +1826,8 @@ def _weekly_nutrition_reply(session: Session, user_id: UUID) -> str:
     )
     today = datetime.now(user_timezone).date()
     first_day = today - timedelta(days=6)
-    start, _ = _nutrition_day_bounds(first_day, user_timezone)
-    _, end = _nutrition_day_bounds(today, user_timezone)
-    meals = list(
-        session.scalars(
-            select(NutritionLog).where(
-                NutritionLog.user_id == user_id,
-                NutritionLog.consumed_at >= start,
-                NutritionLog.consumed_at < end,
-            )
-        )
-    )
-    meals_by_day: dict[date, list[NutritionLog]] = defaultdict(list)
-    for meal in meals:
-        consumed_at = meal.consumed_at
-        if consumed_at is None:
-            continue
-        if consumed_at.tzinfo is None:
-            consumed_at = consumed_at.replace(tzinfo=UTC)
-        meals_by_day[consumed_at.astimezone(user_timezone).date()].append(meal)
+    meals_by_day = nutrition_meals_by_day(session, user_id, first_day, today, user_timezone)
+    meals = [meal for day_meals in meals_by_day.values() for meal in day_meals]
 
     goal = session.scalar(
         select(NutritionGoal).where(NutritionGoal.user_id == user_id)

@@ -181,3 +181,76 @@ select {
   stroke: var(--tg-theme-text-color, #111);
   stroke-width: 2;
 }
+
+.bar-chart {
+  display: flex;
+  gap: 0.15rem;
+  align-items: stretch;
+}
+
+button.bar-chart-item {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.25rem 0;
+  background: transparent;
+  color: var(--tg-theme-text-color, #111);
+  font-size: 0.75rem;
+}
+
+.bar-chart-item[aria-pressed="true"] {
+  outline: 2px solid var(--tg-theme-button-color, #2481cc);
+  outline-offset: -2px;
+}
+
+.bar-chart-area {
+  width: 100%;
+  height: 7rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  border-bottom: 1px solid var(--tg-theme-hint-color, #707579);
+}
+
+.bar-chart-bar {
+  width: 60%;
+  min-height: 2px;
+  background: var(--tg-theme-button-color, #2481cc);
+  border-radius: 3px 3px 0 0;
+}
+
+.bar-chart-bar.incomplete {
+  opacity: 0.6;
+}
+
+.bar-chart-week-status {
+  min-height: 1em;
+}
+
+.chart-detail {
+  margin: 0.75rem 0;
+}
+
+.chart-detail h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+}
+
+.nutrition-day-totals {
+  margin: 0;
+}
+
+.nutrition-day-totals div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.nutrition-day-totals dd {
+  margin: 0;
+  text-align: right;
+}

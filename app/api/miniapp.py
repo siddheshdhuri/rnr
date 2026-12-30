@@ -1,7 +1,7 @@
 """Read-only JSON API for the Telegram Mini App."""
 
 import logging
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -13,8 +13,9 @@ from app.api.auth import current_user_id
 from app.core.nutrition_goals import goal_label
 from app.core.reports import (
     exercise_names, exercise_progress, nutrition_day, nutrition_day_bounds, nutrition_history,
-    user_timezone, workout_history,
+    nutrition_meals_by_day, user_timezone, workout_history, workout_weekly_counts,
 )
+from app.db.models import NutritionLog
 from app.db.session import get_session_factory
 
 router = APIRouter(prefix="/api")
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 NUTRIENTS = ("calories", "protein_grams", "carbohydrates_grams", "fat_grams", "fiber_grams")
 WORKOUT_PAGE_SIZE = 10
 NUTRITION_PAGE_SIZE = 10
+WORKOUT_FREQUENCY_WEEKS = 4
 
 
 def local_time(value: datetime, timezone: ZoneInfo) -> datetime:
@@ -37,6 +39,18 @@ class Nutrients(BaseModel):
     carbohydrates_grams: float | None
     fat_grams: float | None
     fiber_grams: float | None
+
+
+def nutrition_totals(
+    meals: list[NutritionLog], *, zero_if_empty: bool = False
+) -> tuple[Nutrients, dict[str, int]]:
+    totals: dict[str, float | None] = {}
+    missing: dict[str, int] = {}
+    for name in NUTRIENTS:
+        recorded = [value for meal in meals if (value := getattr(meal, name)) is not None]
+        missing[name] = len(meals) - len(recorded)
+        totals[name] = sum(recorded) if recorded or (zero_if_empty and not meals) else None
+    return Nutrients(**totals), missing
 
 
 class Meal(Nutrients):
@@ -74,6 +88,19 @@ class NutritionHistory(BaseModel):
     page_size: int
 
 
+class NutritionTrendDay(BaseModel):
+    date: date
+    meal_count: int
+    totals: Nutrients
+    missing: dict[str, int]
+
+
+class NutritionTrends(BaseModel):
+    timezone: str
+    timezone_configured: bool
+    days: list[NutritionTrendDay]
+
+
 class ExerciseSet(BaseModel):
     id: UUID
     set_number: int
@@ -101,6 +128,20 @@ class WorkoutHistory(BaseModel):
     workouts: list[Workout]
     has_more: bool
     page_size: int
+
+
+class WorkoutWeek(BaseModel):
+    week_start: date
+    week_end: date
+    sessions: int
+    is_current: bool
+
+
+class WorkoutFrequency(BaseModel):
+    timezone: str
+    timezone_configured: bool
+    through_date: date
+    weeks: list[WorkoutWeek]
 
 
 class ExerciseOption(BaseModel):
@@ -143,13 +184,7 @@ def today_nutrition(
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
 
-    totals: dict[str, float | None] = {}
-    missing: dict[str, int] = {}
-    for name in NUTRIENTS:
-        recorded = [value for meal in meals if (value := getattr(meal, name)) is not None]
-        missing[name] = len(meals) - len(recorded)
-        # No meals means zero; meals with no estimates means unknown.
-        totals[name] = sum(recorded) if recorded or not meals else None
+    totals, missing = nutrition_totals(meals, zero_if_empty=True)
 
     items = []
     for meal in meals:
@@ -172,10 +207,38 @@ def today_nutrition(
             label=goal_label(goal.goal),
             **{name: getattr(goal, name) for name in NUTRIENTS},
         ),
-        totals=Nutrients(**totals),
+        totals=totals,
         missing=missing,
         meals=items,
     )
+
+
+@router.get("/nutrition/trends")
+def nutrition_trends(
+    response: Response, user_id: UUID = Depends(current_user_id)
+) -> NutritionTrends:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            timezone, configured, _ = user_timezone(session, user_id)
+            today = datetime.now(timezone).date()
+            first_day = today - timedelta(days=6)
+            meals_by_day = nutrition_meals_by_day(
+                session, user_id, first_day, today, timezone
+            )
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load nutrition trends: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+
+    days = []
+    for offset in range(7):
+        day = first_day + timedelta(days=offset)
+        meals = meals_by_day.get(day, [])
+        totals, missing = nutrition_totals(meals)
+        days.append(NutritionTrendDay(
+            date=day, meal_count=len(meals), totals=totals, missing=missing
+        ))
+    return NutritionTrends(timezone=timezone.key, timezone_configured=configured, days=days)
 
 
 @router.get("/nutrition/history")
@@ -258,6 +321,36 @@ def workouts(
         ],
         has_more=has_more,
         page_size=WORKOUT_PAGE_SIZE,
+    )
+
+
+@router.get("/workouts/frequency")
+def workout_frequency(
+    response: Response, user_id: UUID = Depends(current_user_id)
+) -> WorkoutFrequency:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            timezone, configured, _ = user_timezone(session, user_id)
+            today = datetime.now(timezone).date()
+            current_week = today - timedelta(days=today.weekday())
+            first_week = current_week - timedelta(weeks=WORKOUT_FREQUENCY_WEEKS - 1)
+            counts = workout_weekly_counts(session, user_id, first_week, today, timezone)
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load workout frequency: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+
+    weeks = []
+    for index in range(WORKOUT_FREQUENCY_WEEKS):
+        start = first_week + timedelta(weeks=index)
+        weeks.append(WorkoutWeek(
+            week_start=start,
+            week_end=start + timedelta(days=6),
+            sessions=counts.get(start, 0),
+            is_current=start == current_week,
+        ))
+    return WorkoutFrequency(
+        timezone=timezone.key, timezone_configured=configured, through_date=today, weeks=weeks
     )
 
 

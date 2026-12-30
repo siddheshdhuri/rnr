@@ -4,6 +4,7 @@ import {
   type NutritionHistory, type NutritionMeal,
 } from "./api";
 import { formatDate } from "./dates";
+import { NutritionTrends } from "./NutritionTrends";
 
 const MACROS: [keyof Nutrients, string][] = [
   ["protein_grams", "Protein"],
@@ -221,6 +222,7 @@ export function Today() {
       {day.meals.map((meal) => (
         <MealCard key={meal.id} meal={meal} when={meal.time} />
       ))}
+      <NutritionTrends />
       <EarlierMeals />
     </main>
   );

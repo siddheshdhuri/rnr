@@ -159,13 +159,17 @@ remain subsequent MVP work.
 ### Telegram Mini App
 
 A read-only Mini App in `webapp/` shows today's meals and progress against the
-current targets, followed by paginated earlier meals. Meals without a recorded
+current targets, a selectable seven-day calorie and macro trend, and paginated
+earlier meals. The trend includes today and six preceding local calendar days;
+unlogged days, recorded zeroes, and missing or incomplete nutrient estimates
+are shown separately. Meals without a recorded
 consumption time appear in the history with their saved time marked; they are
 not included in today's totals. The app also shows paginated confirmed workout
 history with exercise and set details. Dates use the user's configured timezone (UTC if unset); exercise
 order is alphabetical because the original exercise order is not stored. Workout
 dates use the saved time when a start time is unavailable. The API serves the
-built files at `/app/`. `/api/nutrition/day`, `/api/nutrition/history` and
+built files at `/app/`. `/api/nutrition/day`, `/api/nutrition/trends`,
+`/api/nutrition/history` and
 `/api/workouts` authenticate each request by verifying the signature on
 Telegram's `initData` (valid for 24 hours) for the bot identified
 by `TELEGRAM_BOT_ID`. The bot token is not needed. Users must already have
@@ -178,6 +182,11 @@ weights or units are excluded and counted. When weights tie, the set with more
 recorded reps is selected. Points are evenly spaced by session, not by elapsed
 time, and selecting a point shows its reps and original recorded weight.
 `/api/exercises` and `/api/exercises/progress` use the same authentication.
+Workout frequency shows saved sessions for the current local Monday–Sunday week
+and the three preceding weeks. The current week is marked as in progress through
+today; a zero means no sessions were saved. It uses the start time, or the saved
+time when no start time is recorded. `/api/workouts/frequency` is authenticated
+in the same way.
 
 To try it with a separate test bot:
 
