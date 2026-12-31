@@ -11,8 +11,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.fasting import as_utc
 from app.core.workout import normalize_weight_unit
-from app.db.models import NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet
+from app.db.models import FastingLog, NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,35 @@ def nutrition_day_bounds(today: date, timezone: ZoneInfo) -> tuple[datetime, dat
         today + timedelta(days=1), datetime.min.time(), tzinfo=timezone
     )
     return local_start.astimezone(UTC), local_end.astimezone(UTC)
+
+
+def fasting_calendar(
+    session: Session, user_id: UUID, first_day: date, now: datetime, timezone: ZoneInfo
+) -> tuple[dict[date, tuple[int, int]], int]:
+    """Group valid completed fasts by local end date: (longest seconds, count)."""
+    start, _ = nutrition_day_bounds(first_day, timezone)
+    rows = session.execute(
+        select(FastingLog.started_at, FastingLog.ended_at).where(
+            FastingLog.user_id == user_id,
+            FastingLog.ended_at >= start,
+            FastingLog.ended_at <= now,
+        )
+    )
+    days: dict[date, tuple[int, int]] = {}
+    invalid_count = 0
+    for started_at, ended_at in rows:
+        assert ended_at is not None
+        duration = (as_utc(ended_at) - as_utc(started_at)).total_seconds()
+        if duration < 0:
+            invalid_count += 1
+            continue
+        day = as_utc(ended_at).astimezone(timezone).date()
+        previous = days.get(day)
+        seconds = int(duration)
+        days[day] = (max(previous[0], seconds), previous[1] + 1) if previous else (seconds, 1)
+    if invalid_count:
+        logger.warning("Excluded %d completed fasts with invalid times from calendar", invalid_count)
+    return days, invalid_count
 
 
 def nutrition_day(

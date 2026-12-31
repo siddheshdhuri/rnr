@@ -209,8 +209,15 @@ grouped case- and whitespace-insensitively; sets without a name appear as
 without active days show no average rather than zero.
 
 The Fasting screen shows the active fast's elapsed time and paginated completed
-fasts. It is read-only; use the chat commands to start, end, correct, or delete
-fasts. `/api/fasting` uses the same authentication and disables caching.
+fasts. Its six-calendar-month calendar colors each day by the duration of the
+longest completed fast ending that day in the user's timezone; active fasts are
+excluded. The date range starts the day after the corresponding date six months
+earlier (clamped to the last day of shorter months). A recorded zero-length
+fast is distinguished from a day without a completed fast. The colors describe
+duration, not health, and invalid records are flagged rather than included.
+It is read-only; use the chat commands to start, end, correct, or delete
+fasts. `/api/fasting` and `/api/fasting/calendar` use the same authentication
+and disable caching.
 Migration `0013_fasting_active` adds a unique index for active fasts. If an
 existing database contains multiple active fasts for a user, resolve those
 records before applying the migration; it does not discard or alter them.

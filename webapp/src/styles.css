@@ -130,6 +130,98 @@ button:disabled {
   font-weight: 600;
 }
 
+.fast-calendar-scroll {
+  overflow-x: auto;
+  padding: 0.3rem 0 0.5rem;
+}
+
+.fast-calendar-layout {
+  --calendar-cell: 24px;
+  --calendar-gap: 4px;
+  width: max-content;
+}
+
+.fast-calendar-months {
+  display: grid;
+  column-gap: var(--calendar-gap);
+  margin-left: 2rem;
+  margin-bottom: 0.35rem;
+  color: var(--tg-theme-hint-color, #707579);
+  font-size: 0.7rem;
+}
+
+.fast-calendar-months span {
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.fast-calendar-body {
+  display: flex;
+}
+
+.fast-calendar-weekdays {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-rows: repeat(7, var(--calendar-cell));
+  row-gap: var(--calendar-gap);
+  width: 2rem;
+  flex-shrink: 0;
+  background: var(--tg-theme-section-bg-color, #fff);
+  color: var(--tg-theme-hint-color, #707579);
+  font-size: 0.65rem;
+  line-height: var(--calendar-cell);
+}
+
+.fast-calendar-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(7, var(--calendar-cell));
+  grid-auto-columns: var(--calendar-cell);
+  gap: var(--calendar-gap);
+}
+
+button.fast-calendar-cell,
+.fast-calendar-swatch {
+  width: var(--calendar-cell, 15px);
+  height: var(--calendar-cell, 15px);
+  border-radius: 3px;
+  padding: 0;
+  background: var(--tg-theme-secondary-bg-color, #e5e9ec);
+}
+
+.fast-calendar-cell:focus-visible,
+.fast-calendar-cell[aria-pressed="true"] {
+  outline: 2px solid var(--tg-theme-text-color, #111);
+  outline-offset: 1px;
+  position: relative;
+}
+
+.fast-calendar-cell.fast-level-1, .fast-calendar-swatch.fast-level-1 { background: #a7ded7; }
+.fast-calendar-cell.fast-level-2, .fast-calendar-swatch.fast-level-2 { background: #5cc5b7; }
+.fast-calendar-cell.fast-level-3, .fast-calendar-swatch.fast-level-3 { background: #1c9e8d; }
+.fast-calendar-cell.fast-level-4, .fast-calendar-swatch.fast-level-4 { background: #087267; }
+
+.fast-calendar-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  color: var(--tg-theme-hint-color, #707579);
+  font-size: 0.72rem;
+}
+
+.fast-calendar-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.fast-calendar-swatch {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
 .card-heading {
   margin-top: 0;
 }

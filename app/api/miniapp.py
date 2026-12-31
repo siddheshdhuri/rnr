@@ -11,9 +11,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.auth import current_user_id
+from app.core.fasting import fasting_calendar_start
 from app.core.nutrition_goals import goal_label
 from app.core.reports import (
-    exercise_names, exercise_progress, nutrition_day, nutrition_day_bounds, nutrition_history,
+    exercise_names, exercise_progress, fasting_calendar, nutrition_day, nutrition_day_bounds, nutrition_history,
     nutrition_meals_by_day, user_timezone, workout_history, workout_weekly_counts,
     WorkoutWeekStats,
 )
@@ -147,6 +148,21 @@ class FastingHistory(BaseModel):
     fasts: list[Fast]
     has_more: bool
     page_size: int
+
+
+class FastingCalendarDay(BaseModel):
+    date: date
+    longest_seconds: int
+    fast_count: int
+
+
+class FastingCalendar(BaseModel):
+    timezone: str
+    timezone_configured: bool
+    first_date: date
+    through_date: date
+    days: list[FastingCalendarDay]
+    invalid_fasts: int
 
 
 class WeeklyExerciseSets(BaseModel):
@@ -394,6 +410,35 @@ def fasting_history(
         fasts=items,
         has_more=len(completed) > FASTING_PAGE_SIZE,
         page_size=FASTING_PAGE_SIZE,
+    )
+
+
+@router.get("/fasting/calendar")
+def fasting_calendar_history(
+    response: Response, user_id: UUID = Depends(current_user_id)
+) -> FastingCalendar:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            timezone, configured, _ = user_timezone(session, user_id)
+            now = datetime.now(UTC)
+            today = now.astimezone(timezone).date()
+            first_day = fasting_calendar_start(today)
+            days, invalid_fasts = fasting_calendar(session, user_id, first_day, now, timezone)
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load fasting calendar: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+
+    return FastingCalendar(
+        timezone=timezone.key,
+        timezone_configured=configured,
+        first_date=first_day,
+        through_date=today,
+        days=[
+            FastingCalendarDay(date=day, longest_seconds=values[0], fast_count=values[1])
+            for day, values in sorted(days.items())
+        ],
+        invalid_fasts=invalid_fasts,
     )
 
 

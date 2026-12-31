@@ -1,12 +1,21 @@
 """Time handling shared by fasting views and Telegram commands."""
 
 import re
-from datetime import UTC, datetime
+from calendar import monthrange
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 
 def as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def fasting_calendar_start(today: date) -> date:
+    """Return the inclusive start of the six-calendar-month window ending today."""
+    year, month = divmod(today.year * 12 + today.month - 1 - 6, 12)
+    month += 1
+    anchor = date(year, month, min(today.day, monthrange(year, month)[1]))
+    return anchor + timedelta(days=1)
 
 
 def parse_fast_time(value: str, timezone: ZoneInfo) -> datetime:

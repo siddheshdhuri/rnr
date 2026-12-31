@@ -97,6 +97,19 @@ export interface FastingHistory {
   page_size: number;
 }
 
+export interface FastingCalendar {
+  timezone: string;
+  timezone_configured: boolean;
+  first_date: string;
+  through_date: string;
+  invalid_fasts: number;
+  days: {
+    date: string;
+    longest_seconds: number;
+    fast_count: number;
+  }[];
+}
+
 export interface Fast {
   id: string;
   started_at: string;
@@ -162,6 +175,10 @@ export function fetchWorkoutFrequency(signal: AbortSignal): Promise<WorkoutFrequ
 
 export function fetchFasting(offset: number, signal: AbortSignal): Promise<FastingHistory> {
   return fetchApi<FastingHistory>(`/api/fasting?offset=${offset}`, signal);
+}
+
+export function fetchFastingCalendar(signal: AbortSignal): Promise<FastingCalendar> {
+  return fetchApi<FastingCalendar>("/api/fasting/calendar", signal);
 }
 
 export function fetchExercises(signal: AbortSignal): Promise<{ exercises: ExerciseOption[] }> {

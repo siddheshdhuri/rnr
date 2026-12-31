@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchFasting, type FastingHistory } from "./api";
 import { formatDate } from "./dates";
+import { FastingCalendar } from "./FastingCalendar";
 
 function duration(start: string, end: number, seconds = false): string {
   const elapsed = Math.floor((end - Date.parse(start)) / 1000);
@@ -75,17 +76,20 @@ export function Fasting() {
       )}
       {!history && !error && <p className="hint">Loading…</p>}
       {history && (
+        <section className="card">
+          <h2 className="card-heading">Current fast</h2>
+          {history.active ? (
+            <>
+              <p className="fast-timer">{duration(history.active.started_at, now + clockOffset, true)}</p>
+              <p className="hint">Started {formatDate(history.active.started_at, history.timezone)}</p>
+              <p className="hint">Use /endfast in the chat when you finish.</p>
+            </>
+          ) : <p className="hint">No active fast. Use /startfast in the chat to start one.</p>}
+        </section>
+      )}
+      <FastingCalendar />
+      {history && (
         <>
-          <section className="card">
-            <h2 className="card-heading">Current fast</h2>
-            {history.active ? (
-              <>
-                <p className="fast-timer">{duration(history.active.started_at, now + clockOffset, true)}</p>
-                <p className="hint">Started {formatDate(history.active.started_at, history.timezone)}</p>
-                <p className="hint">Use /endfast in the chat when you finish.</p>
-              </>
-            ) : <p className="hint">No active fast. Use /startfast in the chat to start one.</p>}
-          </section>
           <h2>Completed fasts</h2>
           {history.fasts.length === 0 && (
             <p className="hint">{offset === 0 ? "No completed fasts yet." : "No more fasts on this page."}</p>

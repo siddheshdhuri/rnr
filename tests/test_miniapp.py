@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.core.fasting import fasting_calendar_start
 from app.db.models import (
     Base, ChannelUserLink, FastingLog, NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet,
 )
@@ -168,6 +169,97 @@ class MiniAppApiTests(unittest.TestCase):
         self.assertEqual(body["fasts"], [])
         with patch("app.api.miniapp.get_session_factory", side_effect=SQLAlchemyError):
             self.assertEqual(self.client.get("/api/fasting", headers=headers).status_code, 503)
+
+    def test_fasting_calendar_groups_longest_fast_by_local_end_date(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            me.timezone = "America/New_York"
+            other = self.add_user(session, "43")
+            session.add_all([
+                FastingLog(user_id=me.id, started_at=datetime(2026, 6, 30, 20, tzinfo=UTC),
+                           ended_at=datetime(2026, 7, 1, 4, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2026, 6, 30, 3, tzinfo=UTC),
+                           ended_at=datetime(2026, 7, 1, 3, 59, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2026, 12, 30, 16, 30, tzinfo=UTC),
+                           ended_at=datetime(2026, 12, 31, 4, 30, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2026, 12, 30, 16, 30, tzinfo=UTC),
+                           ended_at=datetime(2026, 12, 31, 5, 30, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2026, 12, 31, 7, tzinfo=UTC),
+                           ended_at=datetime(2026, 12, 31, 8, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2026, 10, 1, 10, tzinfo=UTC),
+                           ended_at=datetime(2026, 10, 1, 10, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2026, 12, 29, 15, tzinfo=UTC),
+                           ended_at=datetime(2026, 12, 29, 14, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2027, 1, 1, 1, 30, tzinfo=UTC),
+                           ended_at=datetime(2027, 1, 1, 2, tzinfo=UTC)),
+                FastingLog(user_id=me.id, started_at=datetime(2026, 12, 31, 20, tzinfo=UTC)),
+                FastingLog(user_id=other.id, started_at=datetime(2026, 12, 30, 5, 30, tzinfo=UTC),
+                           ended_at=datetime(2026, 12, 31, 5, 30, tzinfo=UTC)),
+            ])
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2027, 1, 1, 1, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        with patch("app.api.miniapp.datetime", FixedDateTime):
+            response = self.client.get(
+                "/api/fasting/calendar", headers={"Authorization": f"tma {signed_init_data()}"}
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        body = response.json()
+        self.assertEqual((body["timezone"], body["first_date"], body["through_date"]),
+                         ("America/New_York", "2026-07-01", "2026-12-31"))
+        self.assertEqual(body["days"], [
+            {"date": "2026-07-01", "longest_seconds": 28800, "fast_count": 1},
+            {"date": "2026-10-01", "longest_seconds": 0, "fast_count": 1},
+            {"date": "2026-12-30", "longest_seconds": 43200, "fast_count": 1},
+            {"date": "2026-12-31", "longest_seconds": 46800, "fast_count": 2},
+        ])
+        self.assertEqual(body["invalid_fasts"], 1)
+
+    def test_fasting_calendar_auth_empty_error_and_six_month_boundaries(self) -> None:
+        with self.sessions.begin() as session:
+            user = self.add_user(session, "42")
+            user.timezone = None
+        self.assertEqual(self.client.get("/api/fasting/calendar").status_code, 401)
+        headers = {"Authorization": f"tma {signed_init_data()}"}
+        body = self.client.get("/api/fasting/calendar", headers=headers).json()
+        self.assertEqual(body["days"], [])
+        self.assertEqual(body["timezone"], "UTC")
+        self.assertFalse(body["timezone_configured"])
+        with patch("app.api.miniapp.fasting_calendar", side_effect=SQLAlchemyError("private")):
+            response = self.client.get("/api/fasting/calendar", headers=headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("private", response.text)
+        self.assertEqual(str(fasting_calendar_start(datetime(2024, 8, 31).date())), "2024-03-01")
+        self.assertEqual(str(fasting_calendar_start(datetime(2025, 3, 15).date())), "2024-09-16")
+
+    def test_fasting_calendar_duration_across_daylight_saving_transition(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            me.timezone = "America/New_York"
+            session.add(FastingLog(
+                user_id=me.id,
+                started_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC),
+                ended_at=datetime(2026, 3, 8, 7, 30, tzinfo=UTC),
+            ))
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2026, 3, 9, 12, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        with patch("app.api.miniapp.datetime", FixedDateTime):
+            response = self.client.get(
+                "/api/fasting/calendar", headers={"Authorization": f"tma {signed_init_data()}"}
+            )
+        self.assertEqual(response.json()["days"], [
+            {"date": "2026-03-08", "longest_seconds": 3600, "fast_count": 1}
+        ])
 
     def test_unknown_telegram_user_is_told_to_start_the_bot(self) -> None:
         response = self.get_day(signed_init_data(999))
