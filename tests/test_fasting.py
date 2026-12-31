@@ -84,6 +84,66 @@ class FastingTests(unittest.TestCase):
             self.assertIsNotNone(fast.ended_at)
             self.assertEqual(session.scalar(select(func.count(FastingLog.id))), 1)
 
+    def test_optional_goal_is_private_validated_and_cleared_on_end(self) -> None:
+        self.send("/startfast 16", chat_type="group")
+        with self.sessions() as session:
+            self.assertEqual(session.scalar(select(func.count(FastingLog.id))), 0)
+        self.send("/fastgoal 16")
+        self.assertIn("no active fast", self.last_text())
+        self.send("/startfast 16")
+        self.assertIn("Goal: 16h", self.last_text())
+        self.send("/fastgoal 18", chat_type="group")
+        with self.sessions() as session:
+            fast = session.scalar(select(FastingLog))
+            self.assertEqual(fast.goal_hours, 16)
+        self.send("/fasts")
+        self.assertIn("Goal: 16h", self.last_text())
+        for invalid in ("0", "169", "-1", "16.5", "999999999999999999999999", "１６"):
+            with self.subTest(invalid=invalid):
+                self.send(f"/fastgoal {invalid}")
+                self.assertIn("whole number", self.last_text())
+                with self.sessions() as session:
+                    self.assertEqual(session.scalar(select(FastingLog)).goal_hours, 16)
+        self.send("/fastgoal clear")
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(FastingLog)).goal_hours)
+        self.send("/fastgoal 18")
+        with self.sessions() as session:
+            self.assertEqual(session.scalar(select(FastingLog)).goal_hours, 18)
+        self.send("/start", user=43)
+        self.send("/startfast 1", user=43)
+        self.send("/fastgoal 168", user=43)
+        with self.sessions() as session:
+            goals = list(session.scalars(select(FastingLog.goal_hours).order_by(FastingLog.goal_hours)))
+            self.assertEqual(goals, [18, 168])
+        self.send("/endfast", user=43)
+        self.send("/endfast")
+        with self.sessions() as session:
+            for fast in session.scalars(select(FastingLog)):
+                self.assertIsNotNone(fast.ended_at)
+                self.assertIsNone(fast.goal_hours)
+        self.send("/startfast")
+        with self.sessions() as session:
+            active = session.scalar(select(FastingLog).where(FastingLog.ended_at.is_(None)))
+            self.assertIsNone(active.goal_hours)
+
+    def test_invalid_start_goal_does_not_start_a_fast(self) -> None:
+        for command in ("/startfast 0", "/startfast 16.5", "/startfast clear"):
+            with self.subTest(command=command):
+                self.send(command)
+                with self.sessions() as session:
+                    self.assertEqual(session.scalar(select(func.count(FastingLog.id))), 0)
+
+    def test_fasting_goal_migration_preserves_existing_fasts(self) -> None:
+        self.send("/startfast")
+        migration = import_module("migrations.versions.0014_fasting_goal")
+        with self.engine.begin() as connection:
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.downgrade()
+                migration.upgrade()
+            self.assertTrue(any(column["name"] == "goal_hours" for column in inspect(connection).get_columns("fasting_logs")))
+            self.assertEqual(connection.exec_driver_sql("SELECT count(*) FROM fasting_logs WHERE goal_hours IS NULL").scalar_one(), 1)
+
     def test_edit_completed_and_active_times_and_reject_invalid(self) -> None:
         self.send("/startfast")
         with self.sessions() as session:

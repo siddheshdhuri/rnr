@@ -38,9 +38,14 @@ expire after eight hours of inactivity; deleting a routine does not delete a
 running copy or past workouts.
 
 Fasting is an optional time log, not medical guidance. In a private chat,
-`/startfast` starts a fast and `/endfast` completes it. Only one fast can be
-active at a time. `/fasts` lists the active fast and recent completed fasts,
-with deletion requiring confirmation; `/fasts 2` shows older entries.
+`/startfast` starts a fast and `/endfast` completes it. Optionally, use
+`/startfast 16` to start with a personal 16-hour goal, or `/fastgoal 16` to set
+or change the active fast's goal. Goals use whole hours from 1 to 168; this
+range is an input limit, not a recommendation. `/fastgoal clear` removes the
+goal. There is no default, and the goal is stored only until the fast ends or
+is deleted. Only one fast can be active at a time. `/fasts` lists the active
+fast and recent completed fasts, with deletion requiring confirmation;
+`/fasts 2` shows older entries.
 To correct a time, copy the ID from `/fasts` and use
 `/editfast ID YYYY-MM-DDTHH:MM` for an active fast or
 `/editfast ID YYYY-MM-DDTHH:MM YYYY-MM-DDTHH:MM` for a completed fast.
@@ -48,8 +53,8 @@ Times are interpreted in the profile timezone (UTC if unset). Ambiguous
 daylight-saving times must include the local UTC offset, for example
 `2026-11-01T01:30-04:00` in America/New_York; nonexistent local times are
 rejected. Times cannot be in the future, and an end cannot precede a start.
-The tracker does not set fasting goals, infer when eating occurred, or claim to
-measure metabolic stages. Fasting may not be suitable for everyone; consider
+The tracker does not infer when eating occurred or claim to measure metabolic
+stages from elapsed time. Fasting may not be suitable for everyone; consider
 speaking to a clinician before fasting.
 
 `/meal <food and amount>` requests approximate calories and macros from the configured LLM
@@ -208,9 +213,13 @@ grouped case- and whitespace-insensitively; sets without a name appear as
 "Exercise not recorded" and are not counted as a distinct named exercise. Weeks
 without active days show no average rather than zero.
 
-The Fasting screen shows the active fast's elapsed time and paginated completed
-fasts. Its six-calendar-month calendar colors each day by the duration of the
-longest completed fast ending that day in the user's timezone; active fasts are
+The Fasting screen shows the active fast's elapsed time in a ring. If a
+personal goal is set in chat, the ring fills toward it and stays full after
+the goal is reached; the timer continues until the fast is ended in chat.
+Changes made in chat appear when the Mini App is reopened or becomes visible.
+The screen also shows paginated completed fasts. Its six-calendar-month
+calendar colors each day by the duration of the longest completed fast ending
+that day in the user's timezone; active fasts are
 excluded. The date range starts the day after the corresponding date six months
 earlier (clamped to the last day of shorter months). A recorded zero-length
 fast is distinguished from a day without a completed fast. The colors describe
@@ -221,6 +230,8 @@ and disable caching.
 Migration `0013_fasting_active` adds a unique index for active fasts. If an
 existing database contains multiple active fasts for a user, resolve those
 records before applying the migration; it does not discard or alter them.
+Migration `0014_fasting_goal` adds the optional active-fast goal. Apply it
+before deploying the updated API and worker.
 
 To try it with a separate test bot:
 

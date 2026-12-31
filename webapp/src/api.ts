@@ -114,6 +114,7 @@ export interface Fast {
   id: string;
   started_at: string;
   ended_at: string | null;
+  goal_hours: number | null;
 }
 
 export interface ExerciseOption {

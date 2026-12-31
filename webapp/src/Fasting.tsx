@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { fetchFasting, type FastingHistory } from "./api";
+import { fetchFasting, type Fast, type FastingHistory } from "./api";
 import { formatDate } from "./dates";
 import { FastingCalendar } from "./FastingCalendar";
 
@@ -12,6 +12,45 @@ function duration(start: string, end: number, seconds = false): string {
   return seconds
     ? `${hours}h ${String(minutes).padStart(2, "0")}m ${String(remaining).padStart(2, "0")}s`
     : `${hours}h ${String(minutes).padStart(2, "0")}m`;
+}
+
+function FastTimer({ fast, now }: { fast: Fast; now: number }) {
+  const elapsed = (now - Date.parse(fast.started_at)) / 1000;
+  const time = duration(fast.started_at, now, true);
+  if (!Number.isFinite(elapsed) || elapsed < 0) return <p className="fast-timer">{time}</p>;
+
+  const goal = fast.goal_hours;
+  const validGoal = goal !== null && Number.isInteger(goal) && goal > 0;
+  const progress = validGoal ? Math.min(100, (elapsed / (goal * 3600)) * 100) : null;
+  return (
+    <>
+      <div
+        className="fast-ring"
+        role={progress !== null ? "progressbar" : undefined}
+        aria-label={progress !== null ? "Fasting goal progress" : undefined}
+        aria-valuemin={progress !== null ? 0 : undefined}
+        aria-valuemax={progress !== null ? 100 : undefined}
+        aria-valuenow={progress !== null ? Math.floor(progress) : undefined}
+        aria-valuetext={progress !== null ? `${time} elapsed, ${fast.goal_hours} hour goal` : undefined}
+      >
+        <svg viewBox="0 0 120 120" aria-hidden="true">
+          <circle className="fast-ring-track" cx="60" cy="60" r="52" />
+          {progress !== null && progress > 0 && (
+            <circle className="fast-ring-fill" cx="60" cy="60" r="52" pathLength="100"
+              strokeDasharray="100" strokeDashoffset={100 - progress} />
+          )}
+        </svg>
+        <div className="fast-ring-center">
+          <p className="fast-timer">{time}</p>
+          <p className="hint">{progress === null ? "Elapsed" : `of ${fast.goal_hours}h goal`}</p>
+        </div>
+      </div>
+      {fast.goal_hours !== null && !validGoal && <p className="hint">Invalid goal. Set or clear it with /fastgoal in the chat.</p>}
+      {progress !== null && progress >= 100 && <p className="hint">Goal reached.</p>}
+      {fast.goal_hours === null && <p className="hint">Optional: use /fastgoal HOURS in the chat to set a goal.</p>}
+      <p className="hint">Elapsed time does not establish a metabolic state.</p>
+    </>
+  );
 }
 
 export function Fasting() {
@@ -80,7 +119,7 @@ export function Fasting() {
           <h2 className="card-heading">Current fast</h2>
           {history.active ? (
             <>
-              <p className="fast-timer">{duration(history.active.started_at, now + clockOffset, true)}</p>
+              <FastTimer fast={history.active} now={now + clockOffset} />
               <p className="hint">Started {formatDate(history.active.started_at, history.timezone)}</p>
               <p className="hint">Use /endfast in the chat when you finish.</p>
             </>

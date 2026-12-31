@@ -138,6 +138,7 @@ class Fast(BaseModel):
     id: UUID
     started_at: datetime
     ended_at: datetime | None
+    goal_hours: int | None
 
 
 class FastingHistory(BaseModel):
@@ -394,6 +395,7 @@ def fasting_history(
                     id=fast.id,
                     started_at=local_time(fast.started_at, timezone),
                     ended_at=local_time(fast.ended_at, timezone) if fast.ended_at else None,
+                    goal_hours=fast.goal_hours if fast.ended_at is None else None,
                 )
 
             active_item = item(active) if active else None

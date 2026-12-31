@@ -125,9 +125,46 @@ button:disabled {
 }
 
 .fast-timer {
-  font-size: 2rem;
+  font-size: clamp(1.1rem, 5vw, 1.65rem);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
+}
+
+.fast-ring {
+  width: min(100%, 15rem);
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  margin: 0.75rem auto;
+}
+
+.fast-ring svg,
+.fast-ring-center {
+  grid-area: 1 / 1;
+}
+
+.fast-ring svg {
+  width: 100%;
+  transform: rotate(-90deg);
+}
+
+.fast-ring circle {
+  fill: none;
+  stroke-width: 8;
+}
+
+.fast-ring-track {
+  stroke: var(--tg-theme-secondary-bg-color, #e8e8ed);
+}
+
+.fast-ring-fill {
+  stroke: var(--tg-theme-button-color, #2481cc);
+  stroke-linecap: round;
+}
+
+.fast-ring-center {
+  max-width: 75%;
+  text-align: center;
 }
 
 .fast-calendar-scroll {

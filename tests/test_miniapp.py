@@ -138,8 +138,8 @@ class MiniAppApiTests(unittest.TestCase):
         with self.sessions.begin() as session:
             me = self.add_user(session, "42")
             other = self.add_user(session, "43")
-            session.add(FastingLog(user_id=me.id, started_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC)))
-            session.add(FastingLog(user_id=other.id, started_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC)))
+            session.add(FastingLog(user_id=me.id, started_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC), goal_hours=16))
+            session.add(FastingLog(user_id=other.id, started_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC), goal_hours=18))
             session.add(FastingLog(
                 user_id=other.id, started_at=datetime(2026, 2, 20, tzinfo=UTC),
                 ended_at=datetime(2026, 2, 20, 1, tzinfo=UTC),
@@ -154,7 +154,11 @@ class MiniAppApiTests(unittest.TestCase):
         self.assertEqual(response.headers["cache-control"], "no-store")
         data = response.json()
         self.assertEqual(data["active"]["started_at"], "2026-03-08T12:00:00+05:30")
+        self.assertEqual(data["active"]["goal_hours"], 16)
+        other_headers = {"Authorization": f"tma {signed_init_data(43)}"}
+        self.assertEqual(self.client.get("/api/fasting", headers=other_headers).json()["active"]["goal_hours"], 18)
         self.assertEqual(len(data["fasts"]), 10)
+        self.assertTrue(all(fast["goal_hours"] is None for fast in data["fasts"]))
         self.assertTrue(data["has_more"])
         self.assertEqual(len(self.client.get("/api/fasting?offset=10", headers=headers).json()["fasts"]), 1)
         self.assertEqual(self.client.get("/api/fasting").status_code, 401)

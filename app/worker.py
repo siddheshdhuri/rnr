@@ -141,7 +141,8 @@ def _telegram_message_reply(text: str | None) -> str:
             "Use /workouts to view, edit, or delete recent sessions, or /summary "
             "for your weekly activity. "
             "Use /routines to create and start reusable workout routines. "
-            "Use /startfast, /endfast, and /fasts to track fasting. "
+            "Use /startfast, /endfast, and /fasts to track fasting; "
+            "/fastgoal sets an optional goal for the active fast. "
             "Use /meal to log food, /nutrition to see today's intake, and "
             "/meals to browse or manage saved meals, and "
             "/nutritionweek for a weekly nutrition summary. Use "
@@ -167,7 +168,8 @@ def _telegram_message_reply(text: str | None) -> str:
         "Use /timezone Europe/London to set your local timezone. "
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity. Use /routines for reusable workout routines. "
-        "Use /startfast, /endfast, and /fasts to track fasting."
+        "Use /startfast, /endfast, and /fasts to track fasting; "
+        "/fastgoal sets an optional goal for the active fast."
     )
 
 
@@ -526,7 +528,7 @@ def process_inbound_event(job_id: str) -> None:
                                     session, user_id, chat_id, photo_observation, photo_caption
                                 )
                         elif text and _is_command(text):
-                            if command in ("/startfast", "/endfast", "/fasts", "/editfast"):
+                            if command in ("/startfast", "/endfast", "/fasts", "/editfast", "/fastgoal"):
                                 if not _message_is_private(event.payload):
                                     _add_text_outbox(
                                         session, user_id, chat_id,
@@ -981,8 +983,25 @@ def _handle_fast_command(
     session: Session, user_id: UUID, chat_id: str, command: str, arguments: str
 ) -> None:
     timezone, configured, _ = _user_timezone(session, user_id)
-    if command in ("/startfast", "/endfast") and arguments:
-        _add_text_outbox(session, user_id, chat_id, f"Use {command} without arguments.")
+    if command == "/endfast" and arguments:
+        _add_text_outbox(session, user_id, chat_id, "Use /endfast without arguments.")
+        return
+
+    goal_hours = None
+    if command in ("/startfast", "/fastgoal") and arguments != "clear":
+        if arguments:
+            if (
+                not arguments.isascii() or not arguments.isdigit()
+                or len(arguments) > 3 or not 1 <= int(arguments) <= 168
+            ):
+                _add_text_outbox(session, user_id, chat_id, "Use a whole number of hours from 1 to 168.")
+                return
+            goal_hours = int(arguments)
+        elif command == "/fastgoal":
+            _add_text_outbox(session, user_id, chat_id, "Use /fastgoal HOURS or /fastgoal clear.")
+            return
+    if command == "/startfast" and arguments == "clear":
+        _add_text_outbox(session, user_id, chat_id, "Use /startfast or /startfast HOURS.")
         return
 
     if command == "/fasts":
@@ -1020,6 +1039,7 @@ def _handle_fast_command(
                 f"\n{status}: {_fast_time(fast.started_at, timezone)}"
                 + (f" to {_fast_time(fast.ended_at, timezone)}" if fast.ended_at else "")
                 + f"\nDuration: {format_fast_duration(fast.started_at, end)}"
+                + (f"\nGoal: {fast.goal_hours}h" if fast.ended_at is None and fast.goal_hours is not None else "")
                 + f"\nID: {fast.id}"
             )
             if has_more:
@@ -1033,7 +1053,8 @@ def _handle_fast_command(
         lines.append(
             "\nCorrect a time: /editfast ID YYYY-MM-DDTHH:MM"
             " [YYYY-MM-DDTHH:MM]. For completed fasts include both times;"
-            " for an active fast include only the start."
+            " for an active fast include only the start. "
+            "Set an optional active goal with /fastgoal HOURS, or remove it with /fastgoal clear."
         )
         _add_text_outbox(
             session, user_id, chat_id, "\n".join(lines),
@@ -1043,7 +1064,7 @@ def _handle_fast_command(
 
     session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
     now = datetime.now(UTC)
-    if command in ("/startfast", "/endfast"):
+    if command in ("/startfast", "/endfast", "/fastgoal"):
         active = session.scalar(
             select(FastingLog)
             .where(FastingLog.user_id == user_id, FastingLog.ended_at.is_(None))
@@ -1053,14 +1074,22 @@ def _handle_fast_command(
             if active:
                 reply = "You already have an active fast. Use /fasts to view it or /endfast to finish it."
             else:
-                session.add(FastingLog(user_id=user_id, started_at=now))
+                session.add(FastingLog(user_id=user_id, started_at=now, goal_hours=goal_hours))
                 reply = f"Fast started at {_fast_time(now, timezone)}. Use /endfast when you finish."
+                if goal_hours is not None:
+                    reply += f" Goal: {goal_hours}h."
+                else:
+                    reply += " Set an optional goal with /fastgoal HOURS."
         elif active is None:
             reply = "There is no active fast. Use /startfast to start one."
+        elif command == "/fastgoal":
+            active.goal_hours = goal_hours
+            reply = f"Fast goal set to {goal_hours}h." if goal_hours is not None else "Fast goal cleared."
         elif as_utc(active.started_at) > now:
             reply = "This fast starts in the future. Correct it with /editfast before ending it."
         else:
             active.ended_at = now
+            active.goal_hours = None
             reply = (
                 f"Fast ended at {_fast_time(now, timezone)}. "
                 f"Duration: {format_fast_duration(active.started_at, now)}."
