@@ -79,6 +79,11 @@ export interface WorkoutFrequency {
     week_end: string;
     sessions: number;
     is_current: boolean;
+    total_sets: number;
+    exercise_count: number;
+    active_days: number;
+    sets_per_active_day: number | null;
+    exercises: { name: string; sets: number }[];
   }[];
 }
 

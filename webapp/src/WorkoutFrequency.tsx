@@ -61,6 +61,50 @@ function FrequencyChart({ frequency }: { frequency: Frequency }) {
           {selected.sessions} saved session{selected.sessions === 1 ? "" : "s"}
           {selected.is_current && ` · current week through ${shortDate(frequency.through_date)}`}
         </p>
+        <h4>Overview</h4>
+        <dl className="weekly-stats">
+          <div>
+            <dt>Total sets</dt>
+            <dd>{selected.total_sets}</dd>
+          </div>
+          <div>
+            <dt>Exercises</dt>
+            <dd>{selected.exercise_count}</dd>
+          </div>
+          <div>
+            <dt>Active days</dt>
+            <dd>{selected.active_days}</dd>
+          </div>
+          <div>
+            <dt>Sets / active day</dt>
+            <dd>{selected.sets_per_active_day === null
+              ? "—"
+              : selected.sets_per_active_day.toLocaleString(undefined, { maximumFractionDigits: 3 })}</dd>
+          </div>
+        </dl>
+        <p className="hint">Active days have at least one saved workout. Sets per active day excludes days without a saved workout.</p>
+        <h4>Sets by exercise</h4>
+        {selected.exercises.length === 0 ? (
+          <p className="hint">No sets recorded for this week.</p>
+        ) : (
+          <ul className="weekly-exercises">
+            {selected.exercises.map((exercise, index) => {
+              const share = exercise.sets / selected.total_sets * 100;
+              const label = share < 0.05 ? "<0.1" : share.toLocaleString(undefined, { maximumFractionDigits: 1 });
+              return (
+                <li key={`${exercise.name}-${index}`} className={`weekly-exercise color-${index % 5}`}>
+                  <div className="weekly-exercise-label">
+                    <strong>{exercise.name}</strong>
+                    <span>{exercise.sets} set{exercise.sets === 1 ? "" : "s"} · {label}%</span>
+                  </div>
+                  <div className="track" aria-hidden="true">
+                    <div className="weekly-exercise-fill" style={{ width: `${share}%` }} />
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
       <p className="hint">Only confirmed, saved sessions are counted; zero means none were saved.</p>
     </>

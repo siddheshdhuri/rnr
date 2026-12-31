@@ -3,6 +3,7 @@
 import logging
 import math
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -127,26 +128,45 @@ def workout_history(
     return workouts, sets, has_more
 
 
+@dataclass
+class WorkoutWeekStats:
+    session_ids: set[UUID] = field(default_factory=set)
+    active_days: set[date] = field(default_factory=set)
+    exercises: dict[str, tuple[str, int]] = field(default_factory=dict)
+
+
 def workout_weekly_counts(
     session: Session, user_id: UUID, first_week: date, today: date, timezone: ZoneInfo
-) -> dict[date, int]:
+) -> dict[date, WorkoutWeekStats]:
     start, _ = nutrition_day_bounds(first_week, timezone)
     _, end = nutrition_day_bounds(today, timezone)
     workout_date = func.coalesce(WorkoutSession.started_at, WorkoutSession.created_at)
-    timestamps = session.scalars(
-        select(workout_date).where(
-            WorkoutSession.user_id == user_id,
-            workout_date >= start,
-            workout_date < end,
+    rows = session.execute(
+        select(WorkoutSession.id, workout_date, WorkoutSet.exercise, func.count(WorkoutSet.id))
+        .outerjoin(WorkoutSet, WorkoutSet.session_id == WorkoutSession.id)
+        .where(
+            WorkoutSession.user_id == user_id, workout_date >= start, workout_date < end,
         )
+        .group_by(WorkoutSession.id, workout_date, WorkoutSet.exercise)
     )
-    counts: dict[date, int] = defaultdict(int)
-    for logged_at in timestamps:
+    counts: dict[date, WorkoutWeekStats] = defaultdict(WorkoutWeekStats)
+    for session_id, logged_at, exercise, set_count in rows:
         if logged_at.tzinfo is None:
             logged_at = logged_at.replace(tzinfo=UTC)
         local_day = logged_at.astimezone(timezone).date()
         week_start = local_day - timedelta(days=local_day.weekday())
-        counts[week_start] += 1
+        week = counts[week_start]
+        week.session_ids.add(session_id)
+        week.active_days.add(local_day)
+        if set_count:
+            name = " ".join((exercise or "").split())
+            key = exercise_key(name)
+            previous = week.exercises.get(key)
+            display = (
+                min((previous[0], name), key=lambda item: (item.casefold(), item))
+                if previous else name
+            )
+            week.exercises[key] = (display, set_count + (previous[1] if previous else 0))
     return counts
 
 

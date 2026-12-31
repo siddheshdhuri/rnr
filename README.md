@@ -201,7 +201,12 @@ Workout frequency shows saved sessions for the current local Monday–Sunday wee
 and the three preceding weeks. The current week is marked as in progress through
 today; a zero means no sessions were saved. It uses the start time, or the saved
 time when no start time is recorded. `/api/workouts/frequency` is authenticated
-in the same way.
+in the same way. Selecting a week shows total sets, distinct named exercises,
+active days, sets per active day, and the share of sets by exercise. An active
+day has at least one saved session, even if it has no sets. Exercise names are
+grouped case- and whitespace-insensitively; sets without a name appear as
+"Exercise not recorded" and are not counted as a distinct named exercise. Weeks
+without active days show no average rather than zero.
 
 The Fasting screen shows the active fast's elapsed time and paginated completed
 fasts. It is read-only; use the chat commands to start, end, correct, or delete
