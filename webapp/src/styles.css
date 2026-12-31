@@ -248,6 +248,78 @@ button.bar-chart-item {
   font-size: 1rem;
 }
 
+.chart-detail h4 {
+  margin: 1.25rem 0 0.6rem;
+  font-size: 0.9rem;
+}
+
+.weekly-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin: 0 0 0.65rem;
+}
+
+.weekly-stats div {
+  padding: 0.75rem;
+  border-left: 4px solid var(--tg-theme-button-color, #2481cc);
+  border-radius: 8px;
+  background: var(--tg-theme-secondary-bg-color, #f1f1f5);
+}
+
+.weekly-stats dt {
+  color: var(--tg-theme-hint-color, #707579);
+  font-size: 0.8rem;
+}
+
+.weekly-stats dd {
+  margin: 0.3rem 0 0;
+  font-size: 1.4rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.weekly-exercises {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.weekly-exercise {
+  --exercise-color: #1687b8;
+  margin: 0.8rem 0;
+}
+
+.weekly-exercise.color-1 { --exercise-color: #d94378; }
+.weekly-exercise.color-2 { --exercise-color: #bd8800; }
+.weekly-exercise.color-3 { --exercise-color: #9255c9; }
+.weekly-exercise.color-4 { --exercise-color: #008f78; }
+
+.weekly-exercise-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin-bottom: 0.4rem;
+}
+
+.weekly-exercise-label strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.weekly-exercise-label span {
+  flex-shrink: 0;
+  color: var(--tg-theme-hint-color, #707579);
+  font-size: 0.85rem;
+}
+
+.weekly-exercise-fill {
+  height: 100%;
+  background: var(--exercise-color);
+  border-radius: 4px;
+}
+
 .nutrition-day-totals {
   margin: 0;
 }

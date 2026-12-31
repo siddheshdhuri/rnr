@@ -484,6 +484,11 @@ class MiniAppApiTests(unittest.TestCase):
                 ("2024-03-11", "2024-03-17", 2, True),
             ],
         )
+        without_sets = body["weeks"][1]
+        self.assertEqual(without_sets["active_days"], 1)
+        self.assertEqual(without_sets["total_sets"], 0)
+        self.assertEqual(without_sets["sets_per_active_day"], 0)
+        self.assertEqual(without_sets["exercises"], [])
 
     def test_workout_frequency_auth_empty_and_database_error(self) -> None:
         with self.sessions.begin() as session:
@@ -496,10 +501,61 @@ class MiniAppApiTests(unittest.TestCase):
         self.assertFalse(result["timezone_configured"])
         self.assertEqual([week["sessions"] for week in result["weeks"]], [0, 0, 0, 0])
         self.assertEqual([week["is_current"] for week in result["weeks"]], [False, False, False, True])
+        self.assertTrue(all(week["total_sets"] == 0 and week["active_days"] == 0
+                            and week["sets_per_active_day"] is None
+                            and week["exercises"] == [] for week in result["weeks"]))
         with patch("app.api.miniapp.workout_weekly_counts", side_effect=SQLAlchemyError("private")):
             response = self.get_workout_frequency(signed_init_data())
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private", response.text)
+
+    def test_workout_frequency_summarizes_sets_and_distinct_local_active_days(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            me.timezone = "America/New_York"
+            other = self.add_user(session, "43")
+            first = WorkoutSession(user_id=me.id, started_at=datetime(2024, 3, 4, 5, 0, tzinfo=UTC))
+            second = WorkoutSession(user_id=me.id, started_at=datetime(2024, 3, 4, 20, 0, tzinfo=UTC))
+            dst = WorkoutSession(user_id=me.id, started_at=datetime(2024, 3, 10, 7, 30, tzinfo=UTC))
+            fallback = WorkoutSession(user_id=me.id, created_at=datetime(2024, 3, 10, 3, 0, tzinfo=UTC))
+            before = WorkoutSession(user_id=me.id, started_at=datetime(2024, 3, 4, 4, 59, tzinfo=UTC))
+            after = WorkoutSession(user_id=me.id, started_at=datetime(2024, 3, 11, 4, 0, tzinfo=UTC))
+            private = WorkoutSession(user_id=other.id, started_at=datetime(2024, 3, 4, 6, 0, tzinfo=UTC))
+            session.add_all([first, second, dst, fallback, before, after, private])
+            session.flush()
+            session.add_all([
+                WorkoutSet(session_id=first.id, exercise=" Bench  Press ", set_number=1),
+                WorkoutSet(session_id=first.id, exercise=" Bench  Press ", set_number=2),
+                WorkoutSet(session_id=first.id, exercise="bench press", set_number=3),
+                WorkoutSet(session_id=first.id, exercise="Squat", set_number=1),
+                WorkoutSet(session_id=second.id, exercise="squat", set_number=1),
+                WorkoutSet(session_id=second.id, exercise="squat", set_number=2),
+                WorkoutSet(session_id=dst.id, exercise="Row", set_number=1),
+                WorkoutSet(session_id=dst.id, exercise=" ", set_number=1),
+                WorkoutSet(session_id=before.id, exercise="Other week", set_number=1),
+                WorkoutSet(session_id=after.id, exercise="Future week", set_number=1),
+                WorkoutSet(session_id=private.id, exercise="Private", set_number=1),
+            ])
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2024, 3, 10, 12, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        with patch("app.api.miniapp.datetime", FixedDateTime):
+            result = self.get_workout_frequency(signed_init_data()).json()
+        week = result["weeks"][-1]
+        self.assertEqual((week["sessions"], week["active_days"], week["total_sets"]), (4, 3, 8))
+        self.assertEqual(week["exercise_count"], 3)
+        self.assertAlmostEqual(week["sets_per_active_day"], 8 / 3)
+        self.assertEqual(week["exercises"], [
+            {"name": "Bench Press", "sets": 3},
+            {"name": "Squat", "sets": 3},
+            {"name": "Exercise not recorded", "sets": 1},
+            {"name": "Row", "sets": 1},
+        ])
+        self.assertEqual(result["weeks"][-2]["exercises"], [{"name": "Other week", "sets": 1}])
 
     def test_exercise_progress_selects_heaviest_per_session_and_excludes_invalid_sets(self) -> None:
         with self.sessions.begin() as session:

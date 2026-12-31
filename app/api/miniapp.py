@@ -15,6 +15,7 @@ from app.core.nutrition_goals import goal_label
 from app.core.reports import (
     exercise_names, exercise_progress, nutrition_day, nutrition_day_bounds, nutrition_history,
     nutrition_meals_by_day, user_timezone, workout_history, workout_weekly_counts,
+    WorkoutWeekStats,
 )
 from app.db.models import FastingLog, NutritionLog
 from app.db.session import get_session_factory
@@ -148,11 +149,21 @@ class FastingHistory(BaseModel):
     page_size: int
 
 
+class WeeklyExerciseSets(BaseModel):
+    name: str
+    sets: int
+
+
 class WorkoutWeek(BaseModel):
     week_start: date
     week_end: date
     sessions: int
     is_current: bool
+    total_sets: int
+    exercise_count: int
+    active_days: int
+    sets_per_active_day: float | None
+    exercises: list[WeeklyExerciseSets]
 
 
 class WorkoutFrequency(BaseModel):
@@ -405,11 +416,24 @@ def workout_frequency(
     weeks = []
     for index in range(WORKOUT_FREQUENCY_WEEKS):
         start = first_week + timedelta(weeks=index)
+        stats = counts.get(start, WorkoutWeekStats())
+        total_sets = sum(count for _, count in stats.exercises.values())
+        active_days = len(stats.active_days)
         weeks.append(WorkoutWeek(
             week_start=start,
             week_end=start + timedelta(days=6),
-            sessions=counts.get(start, 0),
+            sessions=len(stats.session_ids),
             is_current=start == current_week,
+            total_sets=total_sets,
+            exercise_count=sum(bool(key) for key in stats.exercises),
+            active_days=active_days,
+            sets_per_active_day=total_sets / active_days if active_days else None,
+            exercises=[
+                WeeklyExerciseSets(name=name or "Exercise not recorded", sets=count)
+                for _, (name, count) in sorted(
+                    stats.exercises.items(), key=lambda item: (-item[1][1], item[0])
+                )
+            ],
         ))
     return WorkoutFrequency(
         timezone=timezone.key, timezone_configured=configured, through_date=today, weeks=weeks
