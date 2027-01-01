@@ -138,17 +138,17 @@ button:disabled {
   margin: 0.75rem auto;
 }
 
-.fast-ring svg,
+.fast-ring > svg,
 .fast-ring-center {
   grid-area: 1 / 1;
 }
 
-.fast-ring svg {
+.fast-ring > svg {
   width: 100%;
   transform: rotate(-90deg);
 }
 
-.fast-ring circle {
+.fast-ring > svg circle {
   fill: none;
   stroke-width: 8;
 }
@@ -165,6 +165,34 @@ button:disabled {
 .fast-ring-center {
   max-width: 75%;
   text-align: center;
+}
+
+.fast-zone-icon {
+  width: 1.8rem;
+  height: 1.8rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.fast-zone-details {
+  margin: 0.75rem 0;
+  font-size: 0.85rem;
+}
+
+.fast-zone-details summary {
+  cursor: pointer;
+}
+
+.fast-zone-details p {
+  margin-top: 0.5rem;
+}
+
+.fast-zone-details ul {
+  padding-left: 1.25rem;
+  margin: 0.5rem 0;
 }
 
 .fast-calendar-scroll {

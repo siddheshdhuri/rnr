@@ -216,6 +216,10 @@ without active days show no average rather than zero.
 The Fasting screen shows the active fast's elapsed time in a ring. If a
 personal goal is set in chat, the ring fills toward it and stays full after
 the goal is reached; the timer continues until the fast is ended in chat.
+An icon and illustrative label reflect time ranges used in some fasting apps.
+These ranges are not validated predictors of metabolism, ketosis, or
+autophagy and are not measurements or recommendations. At 36 hours or more
+the screen does not assign a label.
 Changes made in chat appear when the Mini App is reopened or becomes visible.
 The screen also shows paginated completed fasts. Its six-calendar-month
 calendar colors each day by the duration of the longest completed fast ending
