@@ -97,6 +97,22 @@ export interface FastingHistory {
   page_size: number;
 }
 
+export interface CardioHistory {
+  timezone: string;
+  timezone_configured: boolean;
+  activities: {
+    id: string;
+    activity: string;
+    duration_minutes: number;
+    distance: number | null;
+    distance_unit: string | null;
+    logged_at: string;
+    used_saved_time: boolean;
+  }[];
+  has_more: boolean;
+  page_size: number;
+}
+
 export interface FastingCalendar {
   timezone: string;
   timezone_configured: boolean;
@@ -176,6 +192,10 @@ export function fetchWorkoutFrequency(signal: AbortSignal): Promise<WorkoutFrequ
 
 export function fetchFasting(offset: number, signal: AbortSignal): Promise<FastingHistory> {
   return fetchApi<FastingHistory>(`/api/fasting?offset=${offset}`, signal);
+}
+
+export function fetchCardio(offset: number, signal: AbortSignal): Promise<CardioHistory> {
+  return fetchApi<CardioHistory>(`/api/cardio?offset=${offset}`, signal);
 }
 
 export function fetchFastingCalendar(signal: AbortSignal): Promise<FastingCalendar> {

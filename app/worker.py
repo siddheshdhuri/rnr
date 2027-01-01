@@ -30,6 +30,7 @@ from app.adapters.telegram import (
     remove_inline_keyboard,
     send_message,
 )
+from app.core.cardio import parse_cardio
 from app.core.config import get_settings
 from app.core.fasting import as_utc, format_fast_duration, parse_fast_time
 from app.core.nutrition import NutritionExtraction, PhotoMealObservation, nutrition_preview
@@ -56,6 +57,8 @@ from app.core.workout import (
 from app.db.models import (
     ActiveWorkoutSession,
     AgentJob,
+    CardioActivity,
+    CardioDraft,
     ChannelUserLink,
     FastingLog,
     InboundEvent,
@@ -83,6 +86,7 @@ OUTBOX_MAX_ATTEMPTS = 8
 OUTBOX_RETRY_DELAYS = (30, 120, 600, 1800, 7200, 21600, 43200)
 OUTBOX_SENDING_TIMEOUT = timedelta(minutes=5)
 WORKOUT_DRAFT_TTL = timedelta(minutes=30)
+CARDIO_DRAFT_TTL = timedelta(minutes=30)
 ACTIVE_WORKOUT_TTL = timedelta(hours=8)
 NUTRITION_GOAL_SETUP_TTL = timedelta(hours=24)
 NUTRITION_PHOTO_SETUP_TTL = timedelta(minutes=30)
@@ -143,6 +147,7 @@ def _telegram_message_reply(text: str | None) -> str:
             "Use /routines to create and start reusable workout routines. "
             "Use /startfast, /endfast, and /fasts to track fasting; "
             "/fastgoal sets an optional goal for the active fast. "
+            "Use /cardio and /cardios to log and view standalone cardio. "
             "Use /meal to log food, /nutrition to see today's intake, and "
             "/meals to browse or manage saved meals, and "
             "/nutritionweek for a weekly nutrition summary. Use "
@@ -169,7 +174,8 @@ def _telegram_message_reply(text: str | None) -> str:
         "Use /workouts to view, edit, or delete recent sessions, or /summary "
         "for your weekly activity. Use /routines for reusable workout routines. "
         "Use /startfast, /endfast, and /fasts to track fasting; "
-        "/fastgoal sets an optional goal for the active fast."
+        "/fastgoal sets an optional goal for the active fast. "
+        "Use /cardio and /cardios to log and view standalone cardio."
     )
 
 
@@ -402,6 +408,9 @@ def process_inbound_event(job_id: str) -> None:
     with session_factory() as session:
         with session.begin():
             session.execute(
+                delete(CardioDraft).where(CardioDraft.expires_at <= datetime.now(UTC))
+            )
+            session.execute(
                 delete(NutritionGoalSetup).where(
                     NutritionGoalSetup.expires_at <= datetime.now(UTC)
                 )
@@ -481,6 +490,8 @@ def process_inbound_event(job_id: str) -> None:
                     callback_data = callback.get("data") if callback else None
                     if isinstance(callback_data, str) and callback_data.startswith("fast:"):
                         _handle_fast_callback(session, user_id, event.payload)
+                    elif isinstance(callback_data, str) and callback_data.startswith("cardio:"):
+                        _handle_cardio_callback(session, user_id, event.payload)
                     elif isinstance(callback_data, str) and callback_data.startswith(
                         "rt:"
                     ):
@@ -536,6 +547,17 @@ def process_inbound_event(job_id: str) -> None:
                                     )
                                 else:
                                     _handle_fast_command(
+                                        session, user_id, chat_id, command,
+                                        _command_arguments(text),
+                                    )
+                            elif command in ("/cardio", "/cardios", "/editcardio"):
+                                if not _message_is_private(event.payload):
+                                    _add_text_outbox(
+                                        session, user_id, chat_id,
+                                        "For privacy, manage cardio in a private chat with RNR.",
+                                    )
+                                else:
+                                    _handle_cardio_command(
                                         session, user_id, chat_id, command,
                                         _command_arguments(text),
                                     )
@@ -1179,6 +1201,224 @@ def _handle_fast_callback(session: Session, user_id: UUID, payload: dict[str, ob
             feedback = "Fast deleted."
         elif action == "cancel":
             feedback = "Deletion canceled. The fast is unchanged."
+    session.add(OutboxMessage(
+        user_id=user_id, provider="telegram",
+        payload={"action": "answer_callback_query", "callback_query_id": callback_id, "text": feedback},
+    ))
+    if (
+        isinstance(chat_id, (str, int)) and not isinstance(chat_id, bool)
+        and isinstance(message_id, int) and not isinstance(message_id, bool)
+    ):
+        session.add(OutboxMessage(
+            user_id=user_id, provider="telegram",
+            payload={"action": "remove_inline_keyboard", "chat_id": str(chat_id), "message_id": message_id},
+        ))
+
+
+def _cardio_description(item: CardioActivity | CardioDraft, timezone: ZoneInfo) -> str:
+    distance = "not recorded" if item.distance is None else f"{item.distance:g} {item.distance_unit}"
+    if item.occurred_at is not None:
+        when = f"Activity time: {_fast_time(item.occurred_at, timezone)}"
+    elif isinstance(item, CardioActivity):
+        when = f"Saved: {_fast_time(item.created_at, timezone)} (activity time not recorded)"
+    else:
+        when = (
+            "Time: original save time (activity time not recorded)"
+            if item.target_id else "Time: save time (activity time not recorded)"
+        )
+    return f"{item.activity} · {item.duration_minutes} min · distance: {distance}\n{when}"
+
+
+def _handle_cardio_command(
+    session: Session, user_id: UUID, chat_id: str, command: str, arguments: str
+) -> None:
+    timezone, configured, _ = _user_timezone(session, user_id)
+    if command == "/cardios":
+        if arguments and (not arguments.isascii() or not arguments.isdigit() or len(arguments) > 6):
+            _add_text_outbox(session, user_id, chat_id, "Use /cardios or /cardios PAGE.")
+            return
+        page = int(arguments) if arguments else 1
+        if page < 1:
+            _add_text_outbox(session, user_id, chat_id, "Page numbers start at 1.")
+            return
+        items = list(session.scalars(
+            select(CardioActivity).where(CardioActivity.user_id == user_id)
+            .order_by(func.coalesce(CardioActivity.occurred_at, CardioActivity.created_at).desc(),
+                      CardioActivity.id.desc())
+            .offset((page - 1) * 5).limit(6)
+        ))
+        lines = [f"Cardio, page {page} (times in {timezone.key})"]
+        if not configured:
+            lines.append("Set your timezone with /timezone.")
+        if not items:
+            lines.append("No cardio on this page." if page > 1 else "No cardio saved yet. Use /cardio to log one.")
+        buttons = []
+        for item in items[:5]:
+            lines.append(f"\n{_cardio_description(item, timezone)}\nID: {item.id}")
+            buttons.append([{
+                "text": f"Delete {item.activity[:30]}",
+                "callback_data": f"cardio:delete:{item.id.hex}",
+            }])
+        if len(items) > 5:
+            lines.append(f"Older entries: /cardios {page + 1}")
+        if page > 1:
+            lines.append(f"Newer entries: /cardios {page - 1}")
+        lines.append("\nEdit: /editcardio ID activity 20 min [2 km] [@YYYY-MM-DDTHH:MM].")
+        _add_text_outbox(
+            session, user_id, chat_id, "\n".join(lines),
+            {"inline_keyboard": buttons} if buttons else None,
+        )
+        return
+
+    target_id = None
+    if command == "/editcardio":
+        parts = arguments.split(maxsplit=1)
+        try:
+            target_id = UUID(parts[0]) if len(parts) == 2 else None
+        except ValueError:
+            target_id = None
+        if target_id is None:
+            _add_text_outbox(session, user_id, chat_id, "Use /editcardio ID activity 20 min [2 km]. Get the ID from /cardios.")
+            return
+        arguments = parts[1]
+    try:
+        entry = parse_cardio(arguments)
+        if entry.time_spec is None or entry.time_spec.lower() == "saved":
+            occurred_at = None
+        else:
+            occurred_at = parse_fast_time(entry.time_spec, timezone)
+            if occurred_at > datetime.now(UTC):
+                raise ValueError("Activity time is in the future")
+    except ValueError:
+        usage = (
+            "/editcardio ID treadmill 20 min [2 km] [@YYYY-MM-DDTHH:MM]"
+            if command == "/editcardio"
+            else "/cardio treadmill 20 min [2 km] [@YYYY-MM-DDTHH:MM]"
+        )
+        _add_text_outbox(
+            session, user_id, chat_id,
+            f"Use {usage}. "
+            "Duration must be 1–1440 whole minutes; distance must be 0–10000 km or mi. "
+            "Times must not be in the future; ambiguous local times need a UTC offset.",
+        )
+        return
+
+    session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
+    target = None
+    if target_id is not None:
+        target = session.scalar(
+            select(CardioActivity)
+            .where(CardioActivity.id == target_id, CardioActivity.user_id == user_id)
+            .with_for_update()
+        )
+        if target is None:
+            _add_text_outbox(session, user_id, chat_id, "That cardio entry is not available.")
+            return
+        if entry.time_spec is None:
+            occurred_at = target.occurred_at
+
+    session.execute(delete(CardioDraft).where(CardioDraft.user_id == user_id))
+    draft = CardioDraft(
+        user_id=user_id, target_id=target_id, activity=entry.activity,
+        duration_minutes=entry.duration_minutes, distance=entry.distance,
+        distance_unit=entry.distance_unit, occurred_at=occurred_at,
+        expires_at=datetime.now(UTC) + CARDIO_DRAFT_TTL,
+    )
+    session.add(draft)
+    session.flush()
+    _add_text_outbox(
+        session, user_id, chat_id,
+        ("Review cardio edit:\n" if target else "Review cardio:\n")
+        + _cardio_description(draft, timezone)
+        + "\nConfirm to save; cancel to discard this preview."
+        + ("" if configured else "\nSet your timezone with /timezone."),
+        {"inline_keyboard": [[
+            {"text": "Confirm", "callback_data": f"cardio:save:{draft.id.hex}"},
+            {"text": "Cancel", "callback_data": f"cardio:cancel:{draft.id.hex}"},
+        ]]},
+    )
+
+
+def _handle_cardio_callback(session: Session, user_id: UUID, payload: dict[str, object]) -> None:
+    callback = _telegram_callback(payload)
+    if callback is None or not isinstance(callback.get("id"), str):
+        return
+    callback_id = callback["id"]
+    message = callback.get("message")
+    chat = message.get("chat") if isinstance(message, dict) else None
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    message_id = message.get("message_id") if isinstance(message, dict) else None
+    data = callback.get("data")
+    parts = data.split(":") if isinstance(data, str) else []
+    try:
+        target_id = UUID(parts[2]) if len(parts) == 3 else None
+    except ValueError:
+        target_id = None
+    action = parts[1] if len(parts) == 3 and parts[0] == "cardio" else ""
+    feedback = "This cardio action is invalid."
+    if not isinstance(chat, dict) or chat.get("type") != "private":
+        feedback = "For privacy, manage cardio in a private chat with RNR."
+    elif target_id is not None and action in ("save", "cancel", "delete", "remove", "keep"):
+        session.scalar(select(UserProfile.id).where(UserProfile.id == user_id).with_for_update())
+        if action in ("save", "cancel"):
+            draft = session.scalar(
+                select(CardioDraft).where(CardioDraft.id == target_id, CardioDraft.user_id == user_id)
+                .with_for_update()
+            )
+            if draft is None:
+                feedback = "This cardio preview has expired or was already handled."
+            elif _is_expired(draft.expires_at):
+                session.delete(draft)
+                feedback = "This cardio preview expired; nothing was changed."
+            elif action == "cancel":
+                session.delete(draft)
+                feedback = "Cardio preview canceled; nothing was changed."
+            else:
+                item = None
+                if draft.target_id is not None:
+                    item = session.scalar(
+                        select(CardioActivity)
+                        .where(CardioActivity.id == draft.target_id, CardioActivity.user_id == user_id)
+                        .with_for_update()
+                    )
+                if draft.target_id is not None and item is None:
+                    feedback = "That cardio entry is no longer available; nothing was changed."
+                else:
+                    if item is None:
+                        item = CardioActivity(user_id=user_id)
+                        session.add(item)
+                    item.activity = draft.activity
+                    item.duration_minutes = draft.duration_minutes
+                    item.distance = draft.distance
+                    item.distance_unit = draft.distance_unit
+                    item.occurred_at = draft.occurred_at
+                    feedback = "Cardio updated." if draft.target_id is not None else "Cardio saved."
+                session.delete(draft)
+        else:
+            item = session.scalar(
+                select(CardioActivity)
+                .where(CardioActivity.id == target_id, CardioActivity.user_id == user_id)
+                .with_for_update()
+            )
+            if item is None:
+                feedback = "That cardio entry is no longer available."
+            elif action == "delete" and isinstance(chat_id, (int, str)) and not isinstance(chat_id, bool):
+                timezone, _, _ = _user_timezone(session, user_id)
+                _add_text_outbox(
+                    session, user_id, str(chat_id),
+                    f"Delete this cardio entry? This cannot be undone.\n{_cardio_description(item, timezone)}",
+                    {"inline_keyboard": [[
+                        {"text": "Delete permanently", "callback_data": f"cardio:remove:{item.id.hex}"},
+                        {"text": "Keep cardio", "callback_data": f"cardio:keep:{item.id.hex}"},
+                    ]]},
+                )
+                feedback = "Please confirm deletion in the chat."
+            elif action == "remove":
+                session.execute(delete(CardioDraft).where(CardioDraft.target_id == item.id))
+                session.delete(item)
+                feedback = "Cardio deleted."
+            elif action == "keep":
+                feedback = "Deletion canceled; cardio is unchanged."
     session.add(OutboxMessage(
         user_id=user_id, provider="telegram",
         payload={"action": "answer_callback_query", "callback_query_id": callback_id, "text": feedback},

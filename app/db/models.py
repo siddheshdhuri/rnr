@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, Uuid, func, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, Uuid, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -90,6 +90,54 @@ class WorkoutSet(Base):
     weight: Mapped[float | None]
     weight_unit: Mapped[str | None] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CardioActivity(Base):
+    __tablename__ = "cardio_activities"
+    __table_args__ = (
+        CheckConstraint("duration_minutes BETWEEN 1 AND 1440", name="ck_cardio_activity_duration"),
+        CheckConstraint(
+            "(distance IS NULL AND distance_unit IS NULL) OR "
+            "(distance IS NOT NULL AND distance_unit IS NOT NULL AND distance BETWEEN 0 AND 10000 "
+            "AND distance_unit IN ('km', 'mi'))",
+            name="ck_cardio_activity_distance",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"), index=True)
+    activity: Mapped[str] = mapped_column(String(80))
+    duration_minutes: Mapped[int] = mapped_column(Integer)
+    distance: Mapped[float | None]
+    distance_unit: Mapped[str | None] = mapped_column(String(2))
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CardioDraft(Base):
+    __tablename__ = "cardio_drafts"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_cardio_drafts_user_id"),
+        CheckConstraint("duration_minutes BETWEEN 1 AND 1440", name="ck_cardio_draft_duration"),
+        CheckConstraint(
+            "(distance IS NULL AND distance_unit IS NULL) OR "
+            "(distance IS NOT NULL AND distance_unit IS NOT NULL AND distance BETWEEN 0 AND 10000 "
+            "AND distance_unit IN ('km', 'mi'))",
+            name="ck_cardio_draft_distance",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_profiles.id"))
+    target_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("cardio_activities.id", ondelete="CASCADE")
+    )
+    activity: Mapped[str] = mapped_column(String(80))
+    duration_minutes: Mapped[int] = mapped_column(Integer)
+    distance: Mapped[float | None]
+    distance_unit: Mapped[str | None] = mapped_column(String(2))
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class WorkoutRoutine(Base):
