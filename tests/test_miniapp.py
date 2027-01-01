@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.fasting import fasting_calendar_start
 from app.db.models import (
-    Base, ChannelUserLink, FastingLog, NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet,
+    Base, CardioActivity, ChannelUserLink, FastingLog, NutritionGoal, NutritionLog, UserProfile, WorkoutSession, WorkoutSet,
 )
 from app.main import app
 
@@ -173,6 +173,54 @@ class MiniAppApiTests(unittest.TestCase):
         self.assertEqual(body["fasts"], [])
         with patch("app.api.miniapp.get_session_factory", side_effect=SQLAlchemyError):
             self.assertEqual(self.client.get("/api/fasting", headers=headers).status_code, 503)
+
+    def test_cardio_history_is_private_paginated_and_timezone_aware(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            other = self.add_user(session, "43")
+            session.add(CardioActivity(
+                user_id=other.id, activity="other user's run", duration_minutes=25,
+                occurred_at=datetime(2026, 3, 10, 6, 30, tzinfo=UTC),
+            ))
+            session.add(CardioActivity(
+                user_id=me.id, activity="walk", duration_minutes=20, distance=0, distance_unit="km",
+                occurred_at=datetime(2026, 3, 8, 6, 30, tzinfo=UTC),
+            ))
+            for day in range(10):
+                session.add(CardioActivity(
+                    user_id=me.id, activity="run", duration_minutes=30,
+                    occurred_at=datetime(2026, 2, 1, tzinfo=UTC) + timedelta(days=day),
+                ))
+        headers = {"Authorization": f"tma {signed_init_data()}"}
+        response = self.client.get("/api/cardio", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        data = response.json()
+        self.assertEqual(data["activities"][0]["logged_at"], "2026-03-08T12:00:00+05:30")
+        self.assertEqual(data["activities"][0]["distance"], 0)
+        self.assertFalse(data["activities"][0]["used_saved_time"])
+        self.assertIsNone(data["activities"][1]["distance"])
+        self.assertEqual(len(data["activities"]), 10)
+        self.assertTrue(data["has_more"])
+        self.assertEqual(len(self.client.get("/api/cardio?offset=10", headers=headers).json()["activities"]), 1)
+        other_headers = {"Authorization": f"tma {signed_init_data(43)}"}
+        self.assertEqual(self.client.get("/api/cardio", headers=other_headers).json()["activities"][0]["activity"], "other user's run")
+        self.assertEqual(self.client.get("/api/cardio").status_code, 401)
+        self.assertEqual(self.client.get("/api/cardio?offset=-1", headers=headers).status_code, 422)
+
+    def test_cardio_empty_saved_time_and_database_error(self) -> None:
+        with self.sessions.begin() as session:
+            me = self.add_user(session, "42")
+            user_id = me.id
+        headers = {"Authorization": f"tma {signed_init_data()}"}
+        self.assertEqual(self.client.get("/api/cardio", headers=headers).json()["activities"], [])
+        with self.sessions.begin() as session:
+            session.add(CardioActivity(user_id=user_id, activity="stairs", duration_minutes=15))
+        item = self.client.get("/api/cardio", headers=headers).json()["activities"][0]
+        self.assertTrue(item["used_saved_time"])
+        self.assertIsNone(item["distance"])
+        with patch("app.api.miniapp.get_session_factory", side_effect=SQLAlchemyError):
+            self.assertEqual(self.client.get("/api/cardio", headers=headers).status_code, 503)
 
     def test_fasting_calendar_groups_longest_fast_by_local_end_date(self) -> None:
         with self.sessions.begin() as session:

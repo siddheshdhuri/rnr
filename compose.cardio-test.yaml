@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rnr_cardio_test
+      POSTGRES_PASSWORD: rnr_local_test_only
+      POSTGRES_DB: rnr_cardio_test
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - cardio_test_db:/var/lib/postgresql/data
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "127.0.0.1:16379:6379"
+
+volumes:
+  cardio_test_db:

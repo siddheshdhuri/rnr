@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.auth import current_user_id
@@ -18,7 +18,7 @@ from app.core.reports import (
     nutrition_meals_by_day, user_timezone, workout_history, workout_weekly_counts,
     WorkoutWeekStats,
 )
-from app.db.models import FastingLog, NutritionLog
+from app.db.models import CardioActivity, FastingLog, NutritionLog
 from app.db.session import get_session_factory
 
 router = APIRouter(prefix="/api")
@@ -28,6 +28,7 @@ NUTRIENTS = ("calories", "protein_grams", "carbohydrates_grams", "fat_grams", "f
 WORKOUT_PAGE_SIZE = 10
 NUTRITION_PAGE_SIZE = 10
 FASTING_PAGE_SIZE = 10
+CARDIO_PAGE_SIZE = 10
 WORKOUT_FREQUENCY_WEEKS = 4
 
 
@@ -130,6 +131,24 @@ class WorkoutHistory(BaseModel):
     timezone: str
     timezone_configured: bool
     workouts: list[Workout]
+    has_more: bool
+    page_size: int
+
+
+class CardioItem(BaseModel):
+    id: UUID
+    activity: str
+    duration_minutes: int
+    distance: float | None
+    distance_unit: str | None
+    logged_at: datetime
+    used_saved_time: bool
+
+
+class CardioHistory(BaseModel):
+    timezone: str
+    timezone_configured: bool
+    activities: list[CardioItem]
     has_more: bool
     page_size: int
 
@@ -367,6 +386,44 @@ def workouts(
         ],
         has_more=has_more,
         page_size=WORKOUT_PAGE_SIZE,
+    )
+
+
+@router.get("/cardio")
+def cardio_history(
+    response: Response,
+    offset: int = Query(default=0, ge=0),
+    user_id: UUID = Depends(current_user_id),
+) -> CardioHistory:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with get_session_factory()() as session:
+            timezone, configured, _ = user_timezone(session, user_id)
+            activities = list(session.scalars(
+                select(CardioActivity)
+                .where(CardioActivity.user_id == user_id)
+                .order_by(
+                    func.coalesce(CardioActivity.occurred_at, CardioActivity.created_at).desc(),
+                    CardioActivity.id.desc(),
+                )
+                .offset(offset).limit(CARDIO_PAGE_SIZE + 1)
+            ))
+            items = [
+                CardioItem(
+                    id=item.id, activity=item.activity, duration_minutes=item.duration_minutes,
+                    distance=item.distance, distance_unit=item.distance_unit,
+                    logged_at=local_time(item.occurred_at or item.created_at, timezone),
+                    used_saved_time=item.occurred_at is None,
+                )
+                for item in activities[:CARDIO_PAGE_SIZE]
+            ]
+    except SQLAlchemyError as exc:
+        logger.warning("Could not load cardio history: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from exc
+
+    return CardioHistory(
+        timezone=timezone.key, timezone_configured=configured, activities=items,
+        has_more=len(activities) > CARDIO_PAGE_SIZE, page_size=CARDIO_PAGE_SIZE,
     )
 
 

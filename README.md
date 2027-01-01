@@ -37,6 +37,24 @@ confirmation. Session edits do not change the saved routine. Live sessions
 expire after eight hours of inactivity; deleting a routine does not delete a
 running copy or past workouts.
 
+Standalone cardio is separate from strength sessions and does not change
+workout-frequency counts. In a private chat, `/cardio treadmill 20 min 2 km`
+creates a preview; confirm it before saving. Activity names can contain spaces,
+and distance is optional, in `km` or `mi`. Durations are whole minutes from 1
+to 1440; distance can be 0 to 10000 with up to three decimal places. An omitted
+distance is not zero. No calories are estimated.
+
+`/cardios` lists entries and IDs; `/cardios 2` shows the next page. Use
+`/editcardio ID treadmill 25 min 3 km` to preview a full replacement, or use
+the list's Delete button and confirm deletion. Canceling a preview changes
+nothing; previews expire after 30 minutes. By default the saved time is shown
+and explicitly marked as such, not assumed to be the activity time. To provide
+an activity time, append `@YYYY-MM-DDTHH:MM`, for example
+`/cardio walk 30 min @2026-03-08T09:30`. Times use the profile timezone,
+must not be in the future, and require an offset when local time is ambiguous.
+Edits preserve an existing activity time unless another time or `@saved` is
+specified; `@saved` clears it and shows the original save time instead.
+
 Fasting is an optional time log, not medical guidance. In a private chat,
 `/startfast` starts a fast and `/endfast` completes it. Optionally, use
 `/startfast 16` to start with a personal 16-hour goal, or `/fastgoal 16` to set
@@ -231,11 +249,65 @@ duration, not health, and invalid records are flagged rather than included.
 It is read-only; use the chat commands to start, end, correct, or delete
 fasts. `/api/fasting` and `/api/fasting/calendar` use the same authentication
 and disable caching.
+The Cardio screen shows paginated standalone activities and distinguishes an
+unrecorded distance from zero. `/api/cardio` is authenticated and not cached;
+use the chat to add, edit or delete entries.
 Migration `0013_fasting_active` adds a unique index for active fasts. If an
 existing database contains multiple active fasts for a user, resolve those
 records before applying the migration; it does not discard or alter them.
 Migration `0014_fasting_goal` adds the optional active-fast goal. Apply it
 before deploying the updated API and worker.
+Migration `0015_cardio_activities` adds cardio activities and preview drafts.
+Apply it before deploying the updated API and worker.
+
+### Isolated local bot-write testing
+
+The read-only test-bot setup below can share a database, but **do not** connect
+a test-bot worker to production PostgreSQL or Valkey: workers share the queue
+and outbox. For local cardio testing, start Docker Desktop and run from the
+repository root:
+
+```sh
+docker compose --env-file /dev/null -p rnr-cardio-test -f compose.cardio-test.yaml up -d
+```
+
+The containers bind only to localhost; their database password is a public,
+test-only placeholder. The PostgreSQL volume persists across container restarts.
+Create a separate local directory, for example `~/.rnr-cardio-test`, and copy
+`cardio-test.env.example` into it as `.env`. Fill in **only the test bot's**
+ID, token and a test webhook secret; keep that file private and out of Git.
+Never copy the production `.env` or use production URLs in this directory.
+
+Set `RNR_REPO` to the absolute repository path, then run the following from the
+separate test directory. `env -i` prevents inherited production variables from
+overriding its test-only `.env`:
+
+```sh
+export RNR_REPO=/absolute/path/to/rnr
+cd "$HOME/.rnr-cardio-test"
+env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$RNR_REPO" \
+  "$RNR_REPO/.venv/bin/python" -c 'import os; from alembic import command; from alembic.config import Config; p = os.environ["PYTHONPATH"]; c = Config(p + "/almbic.ini"); c.set_main_option("script_location", p + "/migrations"); command.upgrade(c, "head")'
+env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$RNR_REPO" \
+  "$RNR_REPO/.venv/bin/uvicorn" app.main:app --host 127.0.0.1 --port 8080
+```
+
+In another terminal, with the same `RNR_REPO` and test directory, run:
+
+```sh
+env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$RNR_REPO" \
+  "$RNR_REPO/.venv/bin/python" -m app.worker
+```
+
+Build the Mini App first, expose the local API over HTTPS, and configure only
+the **test bot's** webhook and menu button to use that URL. Use the same
+test-only webhook secret in the API and Telegram webhook registration. The
+test bot needs a fresh `/start` profile in the test database. Stop the tunnel
+when finished. To stop the containers without deleting the test database, run
+from the repository root:
+
+```sh
+docker compose --env-file /dev/null -p rnr-cardio-test -f compose.cardio-test.yaml down
+```
 
 To try it with a separate test bot:
 
